@@ -153,6 +153,16 @@ func (t *Telegram) confirm(ctx context.Context, action string) error {
 	case "act":
 		file, err = t.service.ServiceActPDF(ctx, t.owner, draft.CounterpartyID, draft.TemplateID, draft.Period)
 	case "reconciliation":
+		if menu != nil && menu.groupID != "" {
+			choice, checkErr := t.currentReconciliationChoice(ctx, menu)
+			if checkErr != nil {
+				err = checkErr
+				break
+			}
+			if choice.ID == "" {
+				return t.reconciliationSelectionChanged(ctx, menu)
+			}
+		}
 		file, err = t.service.ReconciliationPDF(ctx, t.owner, draft.CounterpartyID, draft.From, draft.To)
 	default:
 		return t.reply(ctx, "Выберите вид документа.", menuKeyboard())

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -11,7 +13,7 @@ import (
 
 func (s *Service) Import(ctx context.Context, owner string, request ImportRequest) (ImportResult, error) {
 	var result ImportResult
-	if len(request.Documents) > 2000 || len(request.Invoices) > 2000 || len(request.Counterparties) > 250 || len(request.Payments) > 10000 {
+	if len(request.Documents) > 2000 || len(request.Invoices) > 2000 || len(request.Counterparties) > 250 || len(request.TenantGroups) > 250 || len(request.Payments) > 10000 {
 		return result, invalid("Слишком большой пакет импорта")
 	}
 	err := s.mutate(ctx, owner, func(current *state, tx pgx.Tx) error {
@@ -54,6 +56,20 @@ func (s *Service) Import(ctx context.Context, owner string, request ImportReques
 				current.Counterparties = append(current.Counterparties, party)
 			} else {
 				current.Counterparties[index] = party
+			}
+		}
+		importedGroups := map[string]bool{}
+		for _, group := range request.TenantGroups {
+			if importedGroups[group.ID] {
+				return conflict("Повторяется идентификатор группы арендатора в импорте")
+			}
+			importedGroups[group.ID] = true
+			group.Name, group.Email = strings.TrimSpace(group.Name), strings.TrimSpace(group.Email)
+			index := slices.IndexFunc(current.TenantGroups, func(old TenantGroup) bool { return old.ID == group.ID })
+			if index < 0 {
+				current.TenantGroups = append(current.TenantGroups, group)
+			} else {
+				current.TenantGroups[index] = group
 			}
 		}
 		files := map[string]Document{}

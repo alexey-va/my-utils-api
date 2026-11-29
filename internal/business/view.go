@@ -1,6 +1,7 @@
 package business
 
 import (
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -146,7 +147,11 @@ func linkHistoricalInvoices(s state, payments []PaymentView) {
 }
 
 func workspaceView(s state, period, counterpartyID string) Workspace {
-	v := Workspace{Seller: s.Seller, Counterparties: []CounterpartyView{}, Invoices: []InvoiceView{}, Payments: []PaymentView{}, Bank: s.Bank, Periods: []string{}, AccountingPeriods: accountingPeriods(s), NextInvoiceNumber: nextNumber(s)}
+	v := Workspace{Seller: s.Seller, TenantGroups: append([]TenantGroup{}, s.TenantGroups...), Counterparties: []CounterpartyView{}, Invoices: []InvoiceView{}, Payments: []PaymentView{}, Bank: s.Bank, Periods: []string{}, AccountingPeriods: accountingPeriods(s), NextInvoiceNumber: nextNumber(s)}
+	group, _ := findTenantGroup(s, counterpartyID)
+	inScope := func(id string) bool {
+		return counterpartyID == "" || id == counterpartyID || slices.Contains(group.CounterpartyIDs, id)
+	}
 	periods := map[string]bool{}
 	accountingMonths := map[string]bool{}
 	for _, p := range v.AccountingPeriods {
@@ -160,7 +165,7 @@ func workspaceView(s state, period, counterpartyID string) Workspace {
 	covered := true
 	for _, invoice := range s.Invoices {
 		periods[invoice.Period] = true
-		if period != "" && period != "all" && invoice.Period != period || counterpartyID != "" && invoice.CounterpartyID != counterpartyID {
+		if period != "" && period != "all" && invoice.Period != period || !inScope(invoice.CounterpartyID) {
 			continue
 		}
 		iv := viewInvoice(s, invoice)
@@ -196,7 +201,7 @@ func workspaceView(s state, period, counterpartyID string) Workspace {
 	}
 	for _, pv := range paymentViews(s) {
 		payment := pv.Payment
-		if counterpartyID != "" && payment.CounterpartyID != counterpartyID {
+		if !inScope(payment.CounterpartyID) {
 			continue
 		}
 		v.Payments = append(v.Payments, pv)
@@ -225,10 +230,13 @@ func workspaceView(s state, period, counterpartyID string) Workspace {
 			}
 		}
 	}
-	for _, party := range v.Counterparties {
-		if counterpartyID == "" || party.ID == counterpartyID {
-			v.Summary.CounterpartyCount++
+	if counterpartyID == "" {
+		v.Summary.CounterpartyCount = len(v.Counterparties)
+		for _, grouped := range s.TenantGroups {
+			v.Summary.CounterpartyCount -= len(grouped.CounterpartyIDs) - 1
 		}
+	} else {
+		v.Summary.CounterpartyCount = 1
 	}
 	v.Summary.ReconciliationComplete = covered && v.Summary.InvoiceCount > 0 && v.Summary.UnallocatedMinor-v.Summary.AdvanceMinor == 0
 	for period := range periods {

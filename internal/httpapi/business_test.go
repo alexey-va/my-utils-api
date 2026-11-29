@@ -13,10 +13,10 @@ import (
 
 type businessRoutesService struct {
 	BusinessService
-	owner, period, party, fileID, token string
-	imported                            business.ImportRequest
-	inactive                            bool
-	statusUpdates                       int
+	owner, period, party, fileID, token, from, to string
+	imported                                      business.ImportRequest
+	inactive                                      bool
+	statusUpdates                                 int
 }
 
 func (s *businessRoutesService) Workspace(_ context.Context, owner, period, party string) (business.Workspace, error) {
@@ -26,6 +26,10 @@ func (s *businessRoutesService) Workspace(_ context.Context, owner, period, part
 func (s *businessRoutesService) File(_ context.Context, owner, id string) (business.File, error) {
 	s.owner, s.fileID = owner, id
 	return business.File{Document: business.Document{ID: id, Filename: "Счёт № 1.pdf", MIMEType: "application/pdf"}, Data: []byte("%PDF-synthetic")}, nil
+}
+func (s *businessRoutesService) ReconciliationPDF(_ context.Context, owner, party, from, to string) (business.File, error) {
+	s.owner, s.party, s.from, s.to = owner, party, from, to
+	return business.File{Document: business.Document{Filename: "Сводный акт.pdf", MIMEType: "application/pdf"}, Data: []byte("%PDF-synthetic")}, nil
 }
 func (s *businessRoutesService) Connect(_ context.Context, owner, token string) (business.Bank, error) {
 	s.owner, s.token = owner, token
@@ -41,7 +45,7 @@ func (s *businessRoutesService) SetCounterpartyInactive(_ context.Context, owner
 	return nil
 }
 func TestBusinessAllRoutesRequireReadyAdmin(t *testing.T) {
-	paths := []struct{ method, path string }{{"GET", ""}, {"PUT", "/counterparties/payer-one/status"}, {"POST", "/invoices"}, {"GET", "/files/private-id"}, {"POST", "/allocations"}, {"DELETE", "/allocations/private-id"}, {"POST", "/bank/connect"}, {"DELETE", "/bank/connect"}, {"POST", "/bank/sync"}, {"POST", "/import"}}
+	paths := []struct{ method, path string }{{"GET", ""}, {"PUT", "/counterparties/payer-one/status"}, {"POST", "/invoices"}, {"GET", "/files/private-id"}, {"GET", "/reconciliation"}, {"POST", "/allocations"}, {"DELETE", "/allocations/private-id"}, {"POST", "/bank/connect"}, {"DELETE", "/bank/connect"}, {"POST", "/bank/sync"}, {"POST", "/import"}}
 	for _, route := range paths {
 		for _, token := range []string{"", "user", "bootstrap-admin"} {
 			t.Run(route.method+route.path+token, func(t *testing.T) {
@@ -122,6 +126,19 @@ func TestBusinessImportRejectsMalformedOrTrailingJSON(t *testing.T) {
 		if response.Code != 400 {
 			t.Fatalf("malformed import = %d %s", response.Code, response.Body.String())
 		}
+	}
+}
+
+func TestBusinessReconciliationDownloadUsesOwnerAndRequestedScope(t *testing.T) {
+	service := &businessRoutesService{}
+	router := NewRouter(Dependencies{Auth: fakeAuth{}, Business: service})
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, wireGuardAdminRequest(http.MethodGet, "/api/admin/business/reconciliation?counterpartyId=group%3Atest&from=2026-10-01&to=2026-10-31&owner=other", ""))
+	if response.Code != http.StatusOK || service.owner != "admin" || service.party != "group:test" || service.from != "2026-10-01" || service.to != "2026-10-31" {
+		t.Fatalf("reconciliation scope = %d, %#v", response.Code, service)
+	}
+	if response.Body.String() != "%PDF-synthetic" || response.Header().Get("Content-Type") != "application/pdf" || response.Header().Get("Cache-Control") != "no-store" || !strings.HasPrefix(response.Header().Get("Content-Disposition"), "attachment;") {
+		t.Fatalf("reconciliation download = %v", response.Header())
 	}
 }
 

@@ -105,7 +105,8 @@ func (s *Service) Workspace(ctx context.Context, owner, period, party string) (W
 		return Workspace{}, err
 	}
 	if party != "" {
-		if _, ok := findParty(current, party); !ok {
+		_, legal := findParty(current, party)
+		if _, grouped := findTenantGroup(current, party); !legal && !grouped {
 			return Workspace{}, missing("Плательщик не найден")
 		}
 	}

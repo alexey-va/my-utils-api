@@ -18,6 +18,11 @@ invoices contribute to totals. Archived/replaced versions remain downloadable.
 existing current `(counterpartyId, templateId, period)` returns 409 rather than
 silently billing twice. Creating an invoice never sends it to the payer.
 
+An owner can group legal payers under one tenant name and shared email.
+Invoices, contracts, bank matching and allocations keep their original legal
+payer IDs. Group membership applies to past and future records. The register
+counts the group as one tenant and can show the combined or individual ledger.
+
 The previous-month document check uses the Moscow calendar and the service
 month, regardless of the current register filter. Current confirmed invoices
 contribute each typed attachment separately. An inactive counterparty is
@@ -91,6 +96,7 @@ type Seller = { name: string; inn: string; address: string; bankName: string;
   bankBik: string; bankAccount: string; bankCorrespondentAccount: string };
 type Counterparty = { id: string; name: string; entityType: 'company'|'ip'|'person';
   inn: string; address: string; inactive: boolean; contacts: Contact[]; templates: InvoiceTemplate[] };
+type TenantGroup = { id: string; name: string; email: string; counterpartyIds: string[] };
 type Document = { id: string; kind: 'invoice'|'act'|'other'; filename: string;
   mimeType: string; size: number; sha256: string };
 type Invoice = { id: string; counterpartyId: string; templateId: string;
@@ -121,7 +127,7 @@ type Summary = { invoicedMinor: number; paidMinor: number; outstandingMinor: num
   advanceMinor: number; invoiceCount: number;
   counterpartyCount: number; paidInvoiceCount: number; partialInvoiceCount: number;
   unreviewedInvoiceCount: number; reconciliationComplete: boolean };
-type Workspace = { seller: Seller; counterparties: CounterpartyView[];
+type Workspace = { seller: Seller; tenantGroups: TenantGroup[]; counterparties: CounterpartyView[];
   invoices: InvoiceView[]; payments: PaymentView[]; summary: Summary;
   bank: Bank; previousPeriod: string; periods: string[]; accountingPeriods: string[]; nextInvoiceNumber: string };
 ```
@@ -163,7 +169,7 @@ archived rows while keeping them visibly distinct.
 ## HTTP endpoints
 
 * `GET /?period=YYYY-MM|all&counterpartyId=...` -> `Workspace` (query filters
-  invoice period and optionally payer; omitted period means all). Return all
+  invoice period and optionally a legal payer or tenant group; omitted period means all). Return all
   payer metadata for create controls; summaries include only the selected scope.
 * `PUT /counterparties/{counterpartyID}/status` body `{inactive: boolean}` ->
   204. Existing counterparties default to active. The status change affects
@@ -177,6 +183,10 @@ archived rows while keeping them visibly distinct.
   visible as `providerState='unknown'`, pending review.
 * `GET /files/{id}` -> authenticated attachment with correct MIME and safe
   Content-Disposition. No public/raw filesystem paths.
+* `GET /reconciliation?counterpartyId=...&from=YYYY-MM-DD&to=YYYY-MM-DD`
+  downloads a private PDF for the inclusive dates. A legal payer ID selects
+  one act. A tenant group ID selects a consolidated balance table followed by
+  an individual act for each payer, with separate details and signature lines.
 * `POST /allocations` body `{invoiceId,paymentId,amountMinor}` -> 201 allocation;
   `DELETE /allocations/{id}` -> 204. Return workspace after re-fetch.
 * `POST /bank/connect` body `{token}` -> `Bank`. Validate with account read,
@@ -188,13 +198,17 @@ archived rows while keeping them visibly distinct.
   APIs. No automatic background schedule is created.
 * `POST /import` -> `{counterpartyCount,invoiceCount,paymentCount,documentCount}`.
   Protected bounded JSON body `{seller?,counterparties?,invoices?,payments?,bank?,
-  historicalPaymentIds?,
+  historicalPaymentIds?,tenantGroups?,
   documents:[{id,filename,mimeType,dataBase64}]}`. Idempotent merge by stable IDs;
   do not erase existing payments, allocations or bank token. Recompute document
   hashes/size and all money totals; validate every reference. This endpoint is
   for initial private archive import, not a public uploader.
   A standalone `{historicalPaymentIds:[...]}` reviews existing credits without
   replacing their raw bank data, invoices, allocations or the bank connection.
+  A standalone `{tenantGroups:[...]}` creates or updates memberships by group ID.
+  Each `group:` ID has a nonempty suffix. Members are existing legal payers in
+  this workspace, and each payer can belong to one group. An import that omits
+  a group preserves its membership and shared email.
 
 Errors: `{message:string}` with 400 validation, 404 owner-scoped unknown ID,
 409 duplicates/allocation conflicts, 413 limits, 502 uncertain bank failure and 503 bank

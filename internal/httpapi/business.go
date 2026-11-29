@@ -19,6 +19,7 @@ type BusinessService interface {
 	SetCounterpartyInactive(context.Context, string, string, bool) error
 	CreateInvoice(context.Context, string, business.CreateInvoiceRequest) (business.InvoiceView, error)
 	File(context.Context, string, string) (business.File, error)
+	ReconciliationPDF(context.Context, string, string, string, string) (business.File, error)
 	Allocate(context.Context, string, business.AllocateRequest) (business.Allocation, error)
 	ReverseAllocation(context.Context, string, string) error
 	Connect(context.Context, string, string) (business.Bank, error)
@@ -36,6 +37,7 @@ func (a *API) registerBusinessRoutes(router chi.Router) {
 	router.Put("/api/admin/business/counterparties/{counterpartyID}/status", a.updateBusinessCounterpartyStatus)
 	router.Post("/api/admin/business/invoices", a.createBusinessInvoice)
 	router.Get("/api/admin/business/files/{fileID}", a.businessFile)
+	router.Get("/api/admin/business/reconciliation", a.businessReconciliation)
 	router.Post("/api/admin/business/allocations", a.createBusinessAllocation)
 	router.Delete("/api/admin/business/allocations/{allocationID}", a.reverseBusinessAllocation)
 	router.Post("/api/admin/business/bank/connect", a.connectBusinessBank)
@@ -98,6 +100,15 @@ func (a *API) businessFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	file, err := a.business.File(r.Context(), businessOwner(r), id)
+	writeBusinessDownload(w, file, err)
+}
+func (a *API) businessReconciliation(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	file, err := a.business.ReconciliationPDF(r.Context(), businessOwner(r), query.Get("counterpartyId"), query.Get("from"), query.Get("to"))
+	writeBusinessDownload(w, file, err)
+}
+func writeBusinessDownload(w http.ResponseWriter, file business.File, err error) {
+	w.Header().Set("Cache-Control", "no-store")
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -105,7 +116,6 @@ func (a *API) businessFile(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", file.MIMEType)
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": file.Filename}))
 	w.Header().Set("Content-Length", strconv.Itoa(len(file.Data)))
-	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(file.Data)

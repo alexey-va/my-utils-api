@@ -22,6 +22,14 @@ func reconciliationFixture() state {
 	return s
 }
 
+func buildReconciliation(s state, party, from, to string, generatedAt time.Time) (reconciliationStatement, error) {
+	report, err := buildReconciliationReport(s, party, from, to, generatedAt)
+	if err != nil {
+		return reconciliationStatement{}, err
+	}
+	return report.members[0], nil
+}
+
 func TestBusinessReconciliationUsesPostedDatesAndOneCharge(t *testing.T) {
 	s := reconciliationFixture()
 	for _, test := range []struct {
@@ -144,7 +152,7 @@ func TestBusinessReconciliationPDF(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		data, err := renderReconciliation(r)
+		data, err := renderReconciliation(reconciliationReport{members: []reconciliationStatement{r}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -157,6 +165,54 @@ func TestBusinessReconciliationPDF(t *testing.T) {
 			if err := os.WriteFile(dir+"/reconciliation-"+variant+".pdf", data, 0600); err != nil {
 				t.Fatal(err)
 			}
+		}
+	}
+}
+
+func TestBusinessGroupedReconciliation(t *testing.T) {
+	s := reconciliationFixture()
+	second, empty, outsider := fixtureParty(), fixtureParty(), fixtureParty()
+	second.ID, second.Name, second.INN = "payer-two", "ООО Тестовая мастерская", "7701234501"
+	empty.ID, empty.Name, empty.INN = "payer-three", "ИП Тестовый", "770123450002"
+	outsider.ID, outsider.Name, outsider.INN = "other", "Другой плательщик", "7701234503"
+	s.Counterparties = append(s.Counterparties, second, empty, outsider)
+	group := TenantGroup{ID: "group:sample", Name: "Пример группы", CounterpartyIDs: []string{"payer-one", second.ID, empty.ID}}
+	s.TenantGroups = []TenantGroup{group}
+	invoice := rentalInvoice("workshop-october", "2026-10", "3", 20000)
+	invoice.CounterpartyID = second.ID
+	unrelated := rentalInvoice("other-october", "2026-10", "4", 8500)
+	unrelated.CounterpartyID = outsider.ID
+	s.Invoices = append(s.Invoices, invoice, unrelated)
+	shared := rentalPayment("split", "2026-10-22", 10000, "Оплата")
+	other := rentalPayment("unrelated", "2026-10-22", 3000, "Оплата")
+	other.CounterpartyID, other.PayerINN = outsider.ID, outsider.INN
+	s.Payments = append(s.Payments, shared, other)
+	s.Allocations = append(s.Allocations,
+		Allocation{ID: "split-first", PaymentID: shared.ID, InvoiceID: "october", AmountMinor: 5000},
+		Allocation{ID: "split-second", PaymentID: shared.ID, InvoiceID: invoice.ID, AmountMinor: 5000})
+	at := time.Date(2026, 11, 7, 12, 0, 0, 0, time.UTC)
+	report, err := buildReconciliationReport(s, group.ID, "2026-10-01", "2026-10-31", at)
+	if err != nil || len(report.members) != 3 || report.groupName != group.Name || report.total != (reconciliationBalances{50000, 220000, 160000, 110000}) {
+		t.Fatalf("group report = %#v, %v", report, err)
+	}
+	if report.members[1].buyer.ID != second.ID || report.members[1].closing != 15000 || len(report.members[2].rows) != 0 {
+		t.Fatalf("missing legal breakdown: %#v", report.members)
+	}
+	view := workspaceView(s, "2026-10", group.ID)
+	// Part of the October receipt settled a September invoice.
+	if view.Summary.InvoiceCount != 2 || view.Summary.InvoicedMinor != 220000 || view.Summary.PaidMinor != 110000 || view.Summary.ReceivedMinor != 160000 || view.Summary.CounterpartyCount != 1 || len(view.Counterparties) != 4 || len(view.Payments) != 3 {
+		t.Fatalf("group view = %+v, invoices %d, payments %d", view.Summary, len(view.Invoices), len(view.Payments))
+	}
+	if all := workspaceView(s, "all", ""); all.Summary.CounterpartyCount != 2 || all.Summary.InvoicedMinor != 328500 {
+		t.Fatalf("overall tenant count or charges changed: %+v", all.Summary)
+	}
+	pdf, err := renderReconciliation(report)
+	if err != nil || !bytes.HasPrefix(pdf, []byte("%PDF-")) || !bytes.Contains(pdf, []byte("/Count 4")) {
+		t.Fatalf("expected a group summary and three individual acts: %v", err)
+	}
+	if dir := os.Getenv("BUSINESS_RECONCILIATION_PDF_DIR"); dir != "" {
+		if err := os.WriteFile(dir+"/reconciliation-group.pdf", pdf, 0600); err != nil {
+			t.Fatal(err)
 		}
 	}
 }

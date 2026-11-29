@@ -16,6 +16,17 @@ func findParty(s state, id string) (Counterparty, bool) {
 	}
 	return Counterparty{}, false
 }
+
+const tenantGroupPrefix = "group:"
+
+func findTenantGroup(s state, id string) (TenantGroup, bool) {
+	for _, group := range s.TenantGroups {
+		if group.ID == id {
+			return group, true
+		}
+	}
+	return TenantGroup{}, false
+}
 func findInvoice(s state, id string) (Invoice, bool) {
 	for _, invoice := range s.Invoices {
 		if invoice.ID == id {
@@ -35,6 +46,9 @@ func findPayment(s state, id string) (Payment, bool) {
 func normalizeParty(p *Counterparty) error {
 	p.Name = strings.TrimSpace(p.Name)
 	p.INN = strings.TrimSpace(p.INN)
+	if strings.HasPrefix(p.ID, tenantGroupPrefix) {
+		return invalid("Идентификатор плательщика не может начинаться с group:")
+	}
 	if !validID(p.ID) || p.Name == "" || utf8.RuneCountInString(p.Name) > 500 || !validINN(p.INN, p.EntityType == "person") || (p.EntityType != "person" && p.EntityType != "company" && p.EntityType != "ip") {
 		return invalid("Неверные реквизиты плательщика")
 	}
@@ -148,6 +162,32 @@ func validateState(s state) error {
 			return conflict("Повторяется идентификатор плательщика")
 		}
 		parties[p.ID] = true
+	}
+	groupIDs, groupedParties := map[string]bool{}, map[string]bool{}
+	for _, group := range s.TenantGroups {
+		suffix, ok := strings.CutPrefix(group.ID, tenantGroupPrefix)
+		if !ok || strings.TrimSpace(suffix) == "" || strings.TrimSpace(suffix) != suffix || !validID(group.ID) || strings.TrimSpace(group.Name) == "" || utf8.RuneCountInString(group.Name) > 500 || len(group.CounterpartyIDs) == 0 || len(group.CounterpartyIDs) > len(parties) {
+			return invalid("Неверные данные группы арендатора")
+		}
+		if groupIDs[group.ID] || parties[group.ID] {
+			return conflict("Повторяется идентификатор группы арендатора")
+		}
+		groupIDs[group.ID] = true
+		if group.Email != "" {
+			address, err := mail.ParseAddress(group.Email)
+			if err != nil || address.Address != group.Email || len(group.Email) > 254 {
+				return invalid("Неверный email группы арендатора")
+			}
+		}
+		for _, id := range group.CounterpartyIDs {
+			if !parties[id] || strings.HasPrefix(id, tenantGroupPrefix) {
+				return invalid("В группе арендатора указан неизвестный плательщик")
+			}
+			if groupedParties[id] {
+				return conflict("Плательщик уже включён в группу арендатора")
+			}
+			groupedParties[id] = true
+		}
 	}
 	for _, invoice := range s.Invoices {
 		if !parties[invoice.CounterpartyID] {

@@ -47,6 +47,12 @@ type Counterparty struct {
 	Contacts   []Contact         `json:"contacts"`
 	Templates  []InvoiceTemplate `json:"templates"`
 }
+type TenantGroup struct {
+	ID              string   `json:"id"`
+	Name            string   `json:"name"`
+	Email           string   `json:"email"`
+	CounterpartyIDs []string `json:"counterpartyIds"`
+}
 type Document struct {
 	ID                  string `json:"id"`
 	Kind                string `json:"kind"`
@@ -156,6 +162,7 @@ type Summary struct {
 }
 type Workspace struct {
 	Seller            Seller             `json:"seller"`
+	TenantGroups      []TenantGroup      `json:"tenantGroups"`
 	Counterparties    []CounterpartyView `json:"counterparties"`
 	Invoices          []InvoiceView      `json:"invoices"`
 	Payments          []PaymentView      `json:"payments"`
@@ -190,6 +197,7 @@ type ImportDocument struct {
 }
 type ImportRequest struct {
 	HistoricalPaymentIDs []string         `json:"historicalPaymentIds,omitempty"`
+	TenantGroups         []TenantGroup    `json:"tenantGroups,omitempty"`
 	Seller               Seller           `json:"seller"`
 	Counterparties       []Counterparty   `json:"counterparties"`
 	Invoices             []Invoice        `json:"invoices"`
@@ -214,6 +222,7 @@ type Coverage struct {
 }
 type state struct {
 	BankAccountScope     string         `json:"bankAccountScope,omitempty"`
+	TenantGroups         []TenantGroup  `json:"tenantGroups,omitempty"`
 	HistoricalPaymentIDs []string       `json:"historicalPaymentIds,omitempty"`
 	Seller               Seller         `json:"seller"`
 	Counterparties       []Counterparty `json:"counterparties"`
@@ -225,7 +234,7 @@ type state struct {
 }
 
 func emptyState() state {
-	return state{Counterparties: []Counterparty{}, Invoices: []Invoice{}, Payments: []Payment{}, Allocations: []Allocation{}, Coverage: []Coverage{}}
+	return state{TenantGroups: []TenantGroup{}, Counterparties: []Counterparty{}, Invoices: []Invoice{}, Payments: []Payment{}, Allocations: []Allocation{}, Coverage: []Coverage{}}
 }
 func invalid(message string) error {
 	return &workout.Error{Status: http.StatusBadRequest, Message: message}

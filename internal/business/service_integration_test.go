@@ -62,6 +62,80 @@ func requireStatus(t *testing.T, err error, status int) {
 	}
 }
 
+func TestBusinessImportedTenantGroupsPreservePayerIdentity(t *testing.T) {
+	service, owner := testService(t, nil)
+	_, otherOwner := testService(t, nil)
+	ctx := context.Background()
+	billing := importFixture()
+	second := fixtureParty()
+	second.ID, second.INN = "payer-two", "7701234570"
+	billing.Counterparties = append(billing.Counterparties, second)
+	if _, err := service.Import(ctx, owner, billing); err != nil {
+		t.Fatal(err)
+	}
+	group := TenantGroup{ID: "group:sample", Name: "Пример", Email: "group@example.invalid", CounterpartyIDs: []string{"payer-one", second.ID}}
+	importGroup := func(group TenantGroup) error {
+		_, err := service.Import(ctx, owner, ImportRequest{TenantGroups: []TenantGroup{group}})
+		return err
+	}
+	if err := importGroup(group); err != nil {
+		t.Fatal(err)
+	}
+	group.Email = "office@example.invalid"
+	if err := importGroup(group); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Import(ctx, owner, billing); err != nil {
+		t.Fatal(err)
+	}
+	newInvoice := fixtureInvoice("later-file", "2026-10", true)
+	newInvoice.CounterpartyID = second.ID
+	if _, err := service.Import(ctx, owner, ImportRequest{Invoices: []Invoice{newInvoice}}); err != nil {
+		t.Fatal(err)
+	}
+	view, err := service.Workspace(ctx, owner, "all", group.ID)
+	if err != nil || len(view.TenantGroups) != 1 || view.TenantGroups[0].Email != group.Email || view.Summary.InvoiceCount != 2 || len(view.Invoices) != 3 || len(view.Counterparties) != 2 || view.Invoices[0].CounterpartyID != second.ID {
+		t.Fatalf("updated group and original invoice scopes = %#v, %v", view, err)
+	}
+	legal, err := service.Workspace(ctx, owner, "all", second.ID)
+	if err != nil || len(legal.Invoices) != 1 || legal.Invoices[0].ID != newInvoice.ID {
+		t.Fatalf("individual payer scope = %#v, %v", legal.Invoices, err)
+	}
+	file, err := service.ReconciliationPDF(ctx, owner, group.ID, "2026-09-01", "2026-10-31")
+	if err != nil || !strings.HasPrefix(file.Filename, "Сводный акт сверки") || file.Size == 0 {
+		t.Fatalf("group PDF = %+v, %v", file.Document, err)
+	}
+	_, err = service.Workspace(ctx, otherOwner, "all", group.ID)
+	requireStatus(t, err, http.StatusNotFound)
+	_, err = service.ReconciliationPDF(ctx, otherOwner, group.ID, "2026-09-01", "2026-10-31")
+	requireStatus(t, err, http.StatusNotFound)
+	_, err = service.ReconciliationPDF(ctx, owner, group.ID, "2026-10-31", "2026-09-01")
+	requireStatus(t, err, http.StatusBadRequest)
+
+	for _, test := range []struct {
+		group TenantGroup
+		code  int
+	}{
+		{TenantGroup{ID: "sample", Name: "Без префикса", CounterpartyIDs: group.CounterpartyIDs}, 400},
+		{TenantGroup{ID: "group:new", Name: "Неизвестный", CounterpartyIDs: []string{"other-owner"}}, 400},
+		{TenantGroup{ID: group.ID, Name: "Пустая группа"}, 400},
+		{TenantGroup{ID: group.ID, Name: "Повтор", CounterpartyIDs: []string{second.ID, second.ID}}, 409},
+		{TenantGroup{ID: "group:overlap", Name: "Пересечение", CounterpartyIDs: []string{second.ID}}, 409},
+		{TenantGroup{ID: group.ID, Name: "Группа", CounterpartyIDs: group.CounterpartyIDs, Email: "bad-address"}, 400},
+	} {
+		requireStatus(t, importGroup(test.group), test.code)
+	}
+	_, err = service.Import(ctx, owner, ImportRequest{TenantGroups: []TenantGroup{group, group}})
+	requireStatus(t, err, http.StatusConflict)
+	view, err = service.Workspace(ctx, owner, "all", group.ID)
+	if err != nil || len(view.TenantGroups) != 1 || view.TenantGroups[0].Email != group.Email || len(view.TenantGroups[0].CounterpartyIDs) != 2 {
+		t.Fatalf("failed import changed existing group: %+v, %v", view.TenantGroups, err)
+	}
+	if err := service.SetCounterpartyInactive(ctx, owner, group.ID, true); err == nil {
+		t.Fatal("group accepted as a legal payer")
+	}
+}
+
 func TestBusinessCounterpartyActivitySurvivesImportAndPeriodScope(t *testing.T) {
 	s, owner := testService(t, nil)
 	_, otherOwner := testService(t, nil)

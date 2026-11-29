@@ -3,6 +3,7 @@ package businessbot
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -108,6 +109,124 @@ func pressReconciliationMenu(t *testing.T, bot *Telegram, sender *reconciliation
 	t.Helper()
 	data, id := sender.button(label)
 	dispatchReconciliationMenu(t, bot, data, true, id)
+}
+
+func (s *reconciliationMenuSender) assertLabels(want ...string) {
+	s.t.Helper()
+	var got []string
+	for _, row := range s.messages[len(s.messages)-1].buttons {
+		for _, button := range row {
+			got = append(got, button.Text)
+		}
+	}
+	if !slices.Equal(got, want) {
+		s.t.Fatalf("picker labels %q, want %q", got, want)
+	}
+}
+
+const reconciliationTestGroupID = "group:orbit-test"
+
+func reconciliationGroupWorkspace() business.Workspace {
+	workspace := assistantFixture()
+	workspace.Counterparties = append(workspace.Counterparties, business.CounterpartyView{
+		Counterparty: business.Counterparty{ID: "gamma", Name: "Гамма"},
+	})
+	workspace.TenantGroups = []business.TenantGroup{{ID: reconciliationTestGroupID, Name: "Орбита", CounterpartyIDs: []string{"alpha", "beta"}}}
+	return workspace
+}
+
+func TestReconciliationGroupMenuOnlyGeneratesTheConfirmedScope(t *testing.T) {
+	for _, test := range []struct{ button, id, name string }{
+		{"Все договоры", reconciliationTestGroupID, "Все договоры · Орбита"},
+		{"Бета", "beta", "Бета"},
+	} {
+		t.Run(test.button, func(t *testing.T) {
+			service := &reconciliationMenuService{workspace: reconciliationGroupWorkspace()}
+			sender := &reconciliationMenuSender{t: t}
+			bot := NewTelegram("workspace-owner", 42, func(context.Context) bool { return true }, sender, service, nil)
+
+			dispatchReconciliationMenu(t, bot, "reconciliation", true, 100)
+			sender.assertLabels("Орбита", "Гамма", "Отмена")
+			old, pickerID := sender.button("Орбита")
+			dispatchReconciliationMenu(t, bot, old, true, pickerID)
+			sender.assertLabels("Все договоры", "Альфа", "Бета", "Назад", "Отмена")
+			pressReconciliationMenu(t, bot, sender, test.button)
+			pressReconciliationMenu(t, bot, sender, "Назад")
+			sender.assertLabels("Все договоры", "Альфа", "Бета", "Назад", "Отмена")
+			pressReconciliationMenu(t, bot, sender, "Назад")
+			sender.assertLabels("Орбита", "Гамма", "Отмена")
+			pressReconciliationMenu(t, bot, sender, "Орбита")
+			choice, samePickerID := sender.button(test.button)
+			if samePickerID != pickerID {
+				t.Fatal("group picker should edit the protected message")
+			}
+			dispatchReconciliationMenu(t, bot, old, true, pickerID)
+			if !strings.Contains(sender.messages[len(sender.messages)-1].text, "устарела") {
+				t.Fatal("old top-level button was accepted in the nested picker")
+			}
+			dispatchReconciliationMenu(t, bot, choice, true, samePickerID)
+			pressReconciliationMenu(t, bot, sender, "Свой период")
+			dispatchReconciliationMenu(t, bot, "2026-09-01 2026-10-31", false, 101)
+			if len(service.generated) != 0 || sender.pdfs != 0 {
+				t.Fatal("PDF generated before confirmation")
+			}
+			if !strings.Contains(sender.messages[len(sender.messages)-1].text, test.name) {
+				t.Fatal("confirmation did not show the selected scope")
+			}
+			// Membership order may change between workspace reads.
+			slices.Reverse(service.workspace.TenantGroups[0].CounterpartyIDs)
+			pressReconciliationMenu(t, bot, sender, "Сформировать PDF")
+			want := [4]string{"workspace-owner", test.id, "2026-09-01", "2026-10-31"}
+			if len(service.generated) != 1 || service.generated[0] != want || sender.pdfs != 1 {
+				t.Fatalf("generated %#v, sent %d PDF(s), wanted one generation %#v", service.generated, sender.pdfs, want)
+			}
+		})
+	}
+}
+
+func TestReconciliationGroupMenuRejectsChangedScope(t *testing.T) {
+	for _, test := range []struct {
+		name, choice string
+		beforePeriod bool
+		groups       []business.TenantGroup
+	}{
+		{name: "removed group before preview", choice: "Все договоры", beforePeriod: true},
+		{
+			name: "replaced member before confirming group", choice: "Все договоры",
+			groups: []business.TenantGroup{{ID: reconciliationTestGroupID, Name: "Орбита", CounterpartyIDs: []string{"alpha", "gamma"}}},
+		},
+		{
+			name: "selected payer moved to another group", choice: "Альфа",
+			groups: []business.TenantGroup{
+				{ID: reconciliationTestGroupID, Name: "Орбита", CounterpartyIDs: []string{"beta"}},
+				{ID: "group:other-test", Name: "Созвездие", CounterpartyIDs: []string{"alpha", "gamma"}},
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			service := &reconciliationMenuService{workspace: reconciliationGroupWorkspace()}
+			sender := &reconciliationMenuSender{t: t}
+			bot := NewTelegram("workspace-owner", 42, func(context.Context) bool { return true }, sender, service, nil)
+
+			dispatchReconciliationMenu(t, bot, "reconciliation", true, 100)
+			pressReconciliationMenu(t, bot, sender, "Орбита")
+			pressReconciliationMenu(t, bot, sender, test.choice)
+			if test.beforePeriod {
+				service.workspace.TenantGroups = test.groups
+				pressReconciliationMenu(t, bot, sender, "Прошлый месяц")
+			} else {
+				pressReconciliationMenu(t, bot, sender, "Прошлый месяц")
+				service.workspace.TenantGroups = test.groups
+				pressReconciliationMenu(t, bot, sender, "Сформировать PDF")
+			}
+			if len(service.generated) != 0 || sender.pdfs != 0 || bot.pending != nil {
+				t.Fatal("stale scope allowed PDF generation")
+			}
+			if !strings.Contains(sender.messages[len(sender.messages)-1].text, "Состав группы изменился") {
+				t.Fatal("stale scope did not prompt the owner to reopen the picker")
+			}
+		})
+	}
 }
 
 func TestReconciliationButtonShowsWorkspacePartiesAndDeliversOnlyAfterConfirmation(t *testing.T) {
