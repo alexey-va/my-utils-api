@@ -29,6 +29,9 @@ func invoiceCovered(s state, invoice Invoice) bool {
 }
 func viewInvoice(s state, invoice Invoice) InvoiceView {
 	v := InvoiceView{Invoice: invoice, Allocations: []Allocation{}}
+	if notification, ok := s.InvoiceNotifications[invoice.ID]; ok {
+		v.Notification = &notification
+	}
 	for _, allocation := range s.Allocations {
 		if allocation.InvoiceID == invoice.ID {
 			if payment, ok := findPayment(s, allocation.PaymentID); ok && ownPayment(s, payment) {

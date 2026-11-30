@@ -62,6 +62,92 @@ func requireStatus(t *testing.T, err error, status int) {
 	}
 }
 
+func TestBusinessInvoiceNotificationLifecycle(t *testing.T) {
+	s, owner := testService(t, nil)
+	_, otherOwner := testService(t, nil)
+	ctx := context.Background()
+	billing := importFixture()
+	if _, err := s.Import(ctx, owner, billing); err != nil {
+		t.Fatal(err)
+	}
+	read := func(owner string) (Workspace, map[string]InvoiceView) {
+		t.Helper()
+		view, err := s.Workspace(ctx, owner, "all", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		invoices := map[string]InvoiceView{}
+		for _, invoice := range view.Invoices {
+			invoices[invoice.ID] = invoice
+		}
+		return view, invoices
+	}
+	before, invoices := read(owner)
+	data, err := json.Marshal(invoices["current"])
+	if err != nil || !strings.Contains(string(data), `"id":"current"`) || strings.Contains(string(data), `"notification"`) {
+		t.Fatalf("unmarked invoice JSON = %s, %v", data, err)
+	}
+	for _, invalid := range []InvoiceNotification{
+		{Channel: "telegram"},
+		{Channel: "email"},
+		{Channel: "email", Recipient: "Display Name <recipient@example.invalid>"},
+		{Channel: "email", Recipient: "not-an-address"},
+		{Channel: "other", Recipient: "name\nother"},
+		{Channel: "max", Recipient: strings.Repeat("a", 255)},
+	} {
+		requireStatus(t, s.UpdateInvoiceNotification(ctx, owner, "current", &invalid), http.StatusBadRequest)
+	}
+	sentAt := time.Date(2026, 9, 1, 12, 34, 56, 0, time.FixedZone("UTC+3", 3*60*60))
+	email := InvoiceNotification{Channel: "email", Recipient: " recipient@example.invalid ", SentAt: &sentAt}
+	requireStatus(t, s.UpdateInvoiceNotification(ctx, otherOwner, "current", &email), http.StatusNotFound)
+	requireStatus(t, s.UpdateInvoiceNotification(ctx, otherOwner, "current", nil), http.StatusNotFound)
+	requireStatus(t, s.UpdateInvoiceNotification(ctx, "invalid-owner", "current", &email), http.StatusNotFound)
+	requireStatus(t, s.UpdateInvoiceNotification(ctx, owner, "current/other", &email), http.StatusNotFound)
+	for range 2 {
+		if err := s.UpdateInvoiceNotification(ctx, owner, "current", &email); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := s.now()
+	whatsApp := InvoiceNotification{Channel: "whatsapp"}
+	if err := s.UpdateInvoiceNotification(ctx, owner, "archived", &whatsApp); err != nil {
+		t.Fatal(err)
+	}
+	s.now = func() time.Time { return start.Add(time.Hour) }
+	if err := s.UpdateInvoiceNotification(ctx, owner, "archived", &whatsApp); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Import(ctx, owner, billing); err != nil {
+		t.Fatal(err)
+	}
+	after, invoices := read(owner)
+	data, err = json.Marshal(invoices["current"].Notification)
+	if err != nil || string(data) != `{"sentAt":"2026-09-01T09:34:56Z","channel":"email","recipient":"recipient@example.invalid"}` {
+		t.Fatalf("saved notification = %s, %v", data, err)
+	}
+	if saved := invoices["archived"].Notification; saved == nil || saved.SentAt == nil || !saved.SentAt.Equal(start) || saved.Channel != "whatsapp" || saved.Recipient != "" {
+		t.Fatalf("retry changed the original default timestamp: %#v", saved)
+	}
+	if before.Summary != after.Summary || len(invoices["current"].Documents) != 1 {
+		t.Fatal("notification changed accounting or invoice attachments")
+	}
+	if _, err := s.Import(ctx, otherOwner, billing); err != nil {
+		t.Fatal(err)
+	}
+	if _, invoices := read(otherOwner); invoices["current"].Notification != nil || invoices["archived"].Notification != nil {
+		t.Fatal("another owner saw saved notifications for the same invoice IDs")
+	}
+	for range 2 {
+		if err := s.UpdateInvoiceNotification(ctx, owner, "current", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, invoices = read(owner)
+	if invoices["current"].Notification != nil || invoices["archived"].Notification == nil {
+		t.Fatal("clear was not scoped to the selected invoice ID")
+	}
+}
+
 func TestBusinessImportedTenantGroupsPreservePayerIdentity(t *testing.T) {
 	service, owner := testService(t, nil)
 	_, otherOwner := testService(t, nil)

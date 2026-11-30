@@ -2,8 +2,10 @@ package business
 
 import (
 	"context"
+	"net/mail"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/alexey-va/my-utils-api/internal/workout"
 	"github.com/google/uuid"
@@ -143,6 +145,64 @@ func (s *Service) CreateInvoice(ctx context.Context, owner string, request Creat
 	// Return the persisted invoice so the UI can show the unknown state; a retry
 	// with the same payer/template/period is rejected before another bank call.
 	return createdView, nil
+}
+
+func (s *Service) UpdateInvoiceNotification(ctx context.Context, owner, id string, request *InvoiceNotification) error {
+	ownerID, err := uuid.Parse(owner)
+	if err != nil || !validID(id) {
+		return missing("Счёт не найден")
+	}
+	var notification InvoiceNotification
+	if request != nil {
+		notification = *request
+		switch notification.Channel {
+		case "email", "max", "whatsapp", "other":
+		default:
+			return invalid("Неизвестный канал отправки счёта")
+		}
+		if strings.ContainsFunc(notification.Recipient, unicode.IsControl) {
+			return invalid("Неверный получатель счёта")
+		}
+		notification.Recipient = strings.TrimSpace(notification.Recipient)
+		if len(notification.Recipient) > 254 {
+			return invalid("Получатель счёта слишком длинный")
+		}
+		if notification.Channel == "email" {
+			address, err := mail.ParseAddress(notification.Recipient)
+			if err != nil || address.Address != notification.Recipient {
+				return invalid("Укажите email получателя счёта")
+			}
+		}
+		if notification.SentAt != nil {
+			sentAt := notification.SentAt.UTC()
+			if sentAt.Year() < 0 || sentAt.Year() > 9999 {
+				return invalid("Неверное время отправки счёта")
+			}
+			notification.SentAt = &sentAt
+		}
+	}
+	return s.mutate(ctx, ownerID.String(), func(current *state, _ pgx.Tx) error {
+		if _, ok := findInvoice(*current, id); !ok {
+			return missing("Счёт не найден")
+		}
+		if request == nil {
+			delete(current.InvoiceNotifications, id)
+			return nil
+		}
+		if notification.SentAt == nil {
+			previous, marked := current.InvoiceNotifications[id]
+			if marked && previous.Channel == notification.Channel && previous.Recipient == notification.Recipient {
+				return nil
+			}
+			sentAt := s.now().UTC()
+			notification.SentAt = &sentAt
+		}
+		if current.InvoiceNotifications == nil {
+			current.InvoiceNotifications = make(map[string]InvoiceNotification)
+		}
+		current.InvoiceNotifications[id] = notification
+		return nil
+	})
 }
 
 func (s *Service) Allocate(ctx context.Context, owner string, request AllocateRequest) (Allocation, error) {

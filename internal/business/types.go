@@ -2,6 +2,7 @@ package business
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/alexey-va/my-utils-api/internal/workout"
 )
@@ -113,12 +114,18 @@ type Bank struct {
 	AccountCount  int    `json:"accountCount"`
 	Error         string `json:"error"`
 }
+type InvoiceNotification struct {
+	SentAt    *time.Time `json:"sentAt"`
+	Channel   string     `json:"channel"`
+	Recipient string     `json:"recipient"`
+}
 type InvoiceView struct {
 	Invoice
-	PaidMinor        int64        `json:"paidMinor"`
-	OutstandingMinor int64        `json:"outstandingMinor"`
-	Status           string       `json:"status"`
-	Allocations      []Allocation `json:"allocations"`
+	PaidMinor        int64                `json:"paidMinor"`
+	OutstandingMinor int64                `json:"outstandingMinor"`
+	Status           string               `json:"status"`
+	Allocations      []Allocation         `json:"allocations"`
+	Notification     *InvoiceNotification `json:"notification,omitempty"`
 }
 type PaymentView struct {
 	Payment
@@ -221,16 +228,17 @@ type Coverage struct {
 	To   string `json:"to"`
 }
 type state struct {
-	BankAccountScope     string         `json:"bankAccountScope,omitempty"`
-	TenantGroups         []TenantGroup  `json:"tenantGroups,omitempty"`
-	HistoricalPaymentIDs []string       `json:"historicalPaymentIds,omitempty"`
-	Seller               Seller         `json:"seller"`
-	Counterparties       []Counterparty `json:"counterparties"`
-	Invoices             []Invoice      `json:"invoices"`
-	Payments             []Payment      `json:"payments"`
-	Allocations          []Allocation   `json:"allocations"`
-	Bank                 Bank           `json:"bank"`
-	Coverage             []Coverage     `json:"coverage"`
+	InvoiceNotifications map[string]InvoiceNotification `json:"invoiceNotifications,omitempty"`
+	BankAccountScope     string                         `json:"bankAccountScope,omitempty"`
+	TenantGroups         []TenantGroup                  `json:"tenantGroups,omitempty"`
+	HistoricalPaymentIDs []string                       `json:"historicalPaymentIds,omitempty"`
+	Seller               Seller                         `json:"seller"`
+	Counterparties       []Counterparty                 `json:"counterparties"`
+	Invoices             []Invoice                      `json:"invoices"`
+	Payments             []Payment                      `json:"payments"`
+	Allocations          []Allocation                   `json:"allocations"`
+	Bank                 Bank                           `json:"bank"`
+	Coverage             []Coverage                     `json:"coverage"`
 }
 
 func emptyState() state {

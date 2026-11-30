@@ -17,6 +17,9 @@ type businessRoutesService struct {
 	imported                                      business.ImportRequest
 	inactive                                      bool
 	statusUpdates                                 int
+	invoiceID                                     string
+	notification                                  *business.InvoiceNotification
+	notificationUpdates                           int
 }
 
 func (s *businessRoutesService) Workspace(_ context.Context, owner, period, party string) (business.Workspace, error) {
@@ -44,8 +47,13 @@ func (s *businessRoutesService) SetCounterpartyInactive(_ context.Context, owner
 	s.statusUpdates++
 	return nil
 }
+func (s *businessRoutesService) UpdateInvoiceNotification(_ context.Context, owner, invoiceID string, notification *business.InvoiceNotification) error {
+	s.owner, s.invoiceID, s.notification = owner, invoiceID, notification
+	s.notificationUpdates++
+	return nil
+}
 func TestBusinessAllRoutesRequireReadyAdmin(t *testing.T) {
-	paths := []struct{ method, path string }{{"GET", ""}, {"PUT", "/counterparties/payer-one/status"}, {"POST", "/invoices"}, {"GET", "/files/private-id"}, {"GET", "/reconciliation"}, {"POST", "/allocations"}, {"DELETE", "/allocations/private-id"}, {"POST", "/bank/connect"}, {"DELETE", "/bank/connect"}, {"POST", "/bank/sync"}, {"POST", "/import"}}
+	paths := []struct{ method, path string }{{"GET", ""}, {"PUT", "/counterparties/payer-one/status"}, {"POST", "/invoices"}, {"PUT", "/invoices/sample/notification"}, {"DELETE", "/invoices/sample/notification"}, {"GET", "/files/private-id"}, {"GET", "/reconciliation"}, {"POST", "/allocations"}, {"DELETE", "/allocations/private-id"}, {"POST", "/bank/connect"}, {"DELETE", "/bank/connect"}, {"POST", "/bank/sync"}, {"POST", "/import"}}
 	for _, route := range paths {
 		for _, token := range []string{"", "user", "bootstrap-admin"} {
 			t.Run(route.method+route.path+token, func(t *testing.T) {
@@ -65,6 +73,33 @@ func TestBusinessAllRoutesRequireReadyAdmin(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestBusinessInvoiceNotificationRoutesScopeToOwner(t *testing.T) {
+	service := &businessRoutesService{}
+	router := NewRouter(Dependencies{Auth: fakeAuth{}, Business: service})
+	const path = "/api/admin/business/invoices/invoice%3Asample/notification?owner=other"
+	for _, body := range []string{`{`, `{} {}`, `{"channel":"email","sentAt":"2026-09-01"}`, `{"channel":"email","sentAt":""}`} {
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, wireGuardAdminRequest(http.MethodPut, path, body))
+		if response.Code != http.StatusBadRequest || service.notificationUpdates != 0 {
+			t.Fatalf("invalid notification %s = %d, updates %d", body, response.Code, service.notificationUpdates)
+		}
+	}
+	response := httptest.NewRecorder()
+	const body = `{"channel":"email","recipient":"example@example.invalid","sentAt":"2026-09-01T12:34:56+03:00","ownerId":"other"}`
+	router.ServeHTTP(response, wireGuardAdminRequest(http.MethodPut, path, body))
+	if response.Code != http.StatusNoContent || response.Body.Len() != 0 || service.owner != "admin" || service.invoiceID != "invoice:sample" || service.notificationUpdates != 1 {
+		t.Fatalf("set notification = %d, %#v", response.Code, service)
+	}
+	if notification := service.notification; notification == nil || notification.Channel != "email" || notification.Recipient != "example@example.invalid" || notification.SentAt == nil || notification.SentAt.UTC().Hour() != 9 {
+		t.Fatalf("set notification payload = %#v", notification)
+	}
+	response = httptest.NewRecorder()
+	router.ServeHTTP(response, wireGuardAdminRequest(http.MethodDelete, "/api/admin/business/invoices/invoice%253Asample/notification", ""))
+	if response.Code != http.StatusNoContent || response.Body.Len() != 0 || service.owner != "admin" || service.invoiceID != "invoice%3Asample" || service.notification != nil || service.notificationUpdates != 2 {
+		t.Fatalf("clear notification = %d, %#v", response.Code, service)
 	}
 }
 

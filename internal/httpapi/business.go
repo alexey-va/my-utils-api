@@ -18,6 +18,7 @@ type BusinessService interface {
 	Workspace(context.Context, string, string, string) (business.Workspace, error)
 	SetCounterpartyInactive(context.Context, string, string, bool) error
 	CreateInvoice(context.Context, string, business.CreateInvoiceRequest) (business.InvoiceView, error)
+	UpdateInvoiceNotification(context.Context, string, string, *business.InvoiceNotification) error
 	File(context.Context, string, string) (business.File, error)
 	ReconciliationPDF(context.Context, string, string, string, string) (business.File, error)
 	Allocate(context.Context, string, business.AllocateRequest) (business.Allocation, error)
@@ -36,6 +37,8 @@ func (a *API) registerBusinessRoutes(router chi.Router) {
 	router.Get("/api/admin/business/", a.businessWorkspace)
 	router.Put("/api/admin/business/counterparties/{counterpartyID}/status", a.updateBusinessCounterpartyStatus)
 	router.Post("/api/admin/business/invoices", a.createBusinessInvoice)
+	router.Put("/api/admin/business/invoices/{invoiceID}/notification", a.updateBusinessInvoiceNotification)
+	router.Delete("/api/admin/business/invoices/{invoiceID}/notification", a.updateBusinessInvoiceNotification)
 	router.Get("/api/admin/business/files/{fileID}", a.businessFile)
 	router.Get("/api/admin/business/reconciliation", a.businessReconciliation)
 	router.Post("/api/admin/business/allocations", a.createBusinessAllocation)
@@ -49,21 +52,24 @@ func businessOwner(request *http.Request) string {
 	principal, _ := principalFrom(request.Context())
 	return principal.User.ID
 }
+func businessPathID(r *http.Request, param string) (string, error) {
+	id := chi.URLParam(r, param)
+	// Chi uses the already decoded path when RawPath is empty.
+	if r.URL.RawPath != "" {
+		return url.PathUnescape(id)
+	}
+	return id, nil
+}
 func (a *API) businessWorkspace(w http.ResponseWriter, r *http.Request) {
 	result, err := a.business.Workspace(r.Context(), businessOwner(r), r.URL.Query().Get("period"), r.URL.Query().Get("counterpartyId"))
 	w.Header().Set("Cache-Control", "no-store")
 	writeDomainResult(w, result, err)
 }
 func (a *API) updateBusinessCounterpartyStatus(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "counterpartyID")
-	// Chi uses the already decoded path when RawPath is empty.
-	if r.URL.RawPath != "" {
-		var err error
-		id, err = url.PathUnescape(id)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "Неверный идентификатор плательщика")
-			return
-		}
+	id, err := businessPathID(r, "counterpartyID")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "Неверный идентификатор плательщика")
+		return
 	}
 	var body struct {
 		Inactive *bool `json:"inactive"`
@@ -92,6 +98,25 @@ func (a *API) createBusinessInvoice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, result)
+}
+func (a *API) updateBusinessInvoiceNotification(w http.ResponseWriter, r *http.Request) {
+	id, err := businessPathID(r, "invoiceID")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "Неверный идентификатор счёта")
+		return
+	}
+	var notification *business.InvoiceNotification
+	if r.Method == http.MethodPut {
+		notification = &business.InvoiceNotification{}
+		if !decodeJSON(w, r, notification) {
+			return
+		}
+	}
+	if err := a.business.UpdateInvoiceNotification(r.Context(), businessOwner(r), id, notification); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 func (a *API) businessFile(w http.ResponseWriter, r *http.Request) {
 	id, err := url.PathUnescape(chi.URLParam(r, "fileID"))

@@ -113,8 +113,10 @@ type Payment = { id: string; date: string; amountMinor: number; currency: 'RUB';
   description: string; accountLabel: string; source: string };
 type Bank = { connected: boolean; lastSyncedAt: string; coverageStart: string;
   coverageEnd: string; accountCount: number; error: string };
+type InvoiceNotification = { sentAt: string; channel: 'email'|'max'|'whatsapp'|'other'; recipient: string };
 type InvoiceView = Invoice & { paidMinor: number; outstandingMinor: number;
-  status: 'paid'|'partial'|'unmatched'|'unreviewed'|'archived'; allocations: Allocation[] };
+  status: 'paid'|'partial'|'unmatched'|'unreviewed'|'archived'; allocations: Allocation[];
+  notification?: InvoiceNotification };
 type PaymentView = Payment & { allocatedMinor: number; unallocatedMinor: number;
   advanceMinor: number; classification: 'rental'|'historical'|'outside_period'|'unclassified';
   allocations: Allocation[]; historicalInvoiceId?: string };
@@ -181,6 +183,15 @@ archived rows while keeping them visibly distinct.
   bank-create intent BEFORE the external call; never retry an uncertain bank
   write automatically. An uncertain result blocks duplicate creation and is
   visible as `providerState='unknown'`, pending review.
+* `PUT /invoices/{invoiceID}/notification` body `{channel,recipient?,sentAt?}` ->
+  204. Record a notification the owner has already sent. The optional `sentAt`
+  uses RFC3339, defaults to the server clock and is returned in UTC. Repeating
+  the same channel and recipient with no timestamp preserves the recorded time.
+  Email requires a single bare email address. Other channels accept a contact
+  label or an empty recipient.
+  `DELETE /invoices/{invoiceID}/notification` -> 204 clears the record. The
+  mark belongs to the exact invoice ID and survives re-import. Both operations
+  only update the owner's register.
 * `GET /files/{id}` -> authenticated attachment with correct MIME and safe
   Content-Disposition. No public/raw filesystem paths.
 * `GET /reconciliation?counterpartyId=...&from=YYYY-MM-DD&to=YYYY-MM-DD`
