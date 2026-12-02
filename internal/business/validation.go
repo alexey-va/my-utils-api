@@ -156,6 +156,7 @@ func validateState(s state) error {
 		return invalid("Достигнут предел размера личного архива")
 	}
 	parties, invoices, payments, allocationIDs, current := map[string]bool{}, map[string]Invoice{}, map[string]Payment{}, map[string]bool{}, map[string]bool{}
+	currentByContract := map[[2]string][]Invoice{}
 	var invoiceTotal, paymentTotal int64
 	for _, p := range s.Counterparties {
 		if parties[p.ID] {
@@ -213,10 +214,20 @@ func validateState(s state) error {
 				return conflict("Текущий счёт для этого шаблона и периода уже существует")
 			}
 			current[key] = true
+			contract := [2]string{invoice.CounterpartyID, invoice.TemplateID}
+			currentByContract[contract] = append(currentByContract[contract], invoice)
 			if invoice.AmountMinor > maxMinor-invoiceTotal {
 				return invalid("Общая сумма архива слишком велика")
 			}
 			invoiceTotal += invoice.AmountMinor
+		}
+	}
+	for _, invoices := range currentByContract {
+		sort.Slice(invoices, func(i, j int) bool { return invoices[i].PeriodStart < invoices[j].PeriodStart })
+		for i := 1; i < len(invoices); i++ {
+			if invoices[i].PeriodStart <= invoices[i-1].PeriodEnd {
+				return conflict("Периоды услуг текущих счетов по одному договору пересекаются")
+			}
 		}
 	}
 	for _, p := range s.Payments {

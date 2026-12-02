@@ -257,10 +257,15 @@ func workspaceView(s state, period, counterpartyID string) Workspace {
 }
 
 func (v *Workspace) setPreviousPeriodDocuments(invoices []Invoice, now time.Time) {
-	v.PreviousPeriod = time.Date(now.Year(), now.Month()-1, 1, 0, 0, 0, 0, now.Location()).Format("2006-01")
+	previous := time.Date(now.Year(), now.Month()-1, 1, 0, 0, 0, 0, now.Location())
+	v.PreviousPeriod = previous.Format("2006-01")
+	firstDay := previous.Format(time.DateOnly)
+	lastDay := previous.AddDate(0, 1, -1).Format(time.DateOnly)
 	byParty := map[string]PeriodDocuments{}
 	for _, invoice := range invoices {
-		if !invoice.IsCurrent || invoice.Period != v.PreviousPeriod || !confirmedInvoice(invoice) {
+		sameMonth := invoice.Period == v.PreviousPeriod
+		coversMonth := invoice.PeriodStart < firstDay && invoice.PeriodEnd >= lastDay
+		if !invoice.IsCurrent || (!sameMonth && !coversMonth) || !confirmedInvoice(invoice) {
 			continue
 		}
 		documents := byParty[invoice.CounterpartyID]
@@ -269,7 +274,8 @@ func (v *Workspace) setPreviousPeriodDocuments(invoices []Invoice, now time.Time
 			case "invoice":
 				documents.Invoice = true
 			case "act":
-				documents.Act = true
+				// Coverage of the invoice does not establish a monthly service act.
+				documents.Act = documents.Act || sameMonth
 			}
 		}
 		byParty[invoice.CounterpartyID] = documents

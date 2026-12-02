@@ -41,6 +41,8 @@ func TestBusinessPreviousPeriodDocumentsRequireCurrentConfirmedRecords(t *testin
 	archived.IsCurrent = false
 	wrongPeriod := issued
 	wrongPeriod.Period = "2027-01"
+	cumulative := issued
+	cumulative.Period, cumulative.PeriodStart = "2026-09", "2026-09-01"
 	bankConfirmed := invoiceOnly
 	bankConfirmed.Provider, bankConfirmed.ProviderState, bankConfirmed.BankDocumentID = "tochka", "created", "bank-document"
 	bankUnknown := bankConfirmed
@@ -60,6 +62,7 @@ func TestBusinessPreviousPeriodDocumentsRequireCurrentConfirmedRecords(t *testin
 		{"imported pair", []Invoice{issued}, PeriodDocuments{Invoice: true, Act: true}},
 		{"current invoice without act", []Invoice{invoiceOnly, archived, wrongPeriod}, PeriodDocuments{Invoice: true}},
 		{"act without invoice", []Invoice{actOnly}, PeriodDocuments{Act: true}},
+		{"cumulative invoice covers month", []Invoice{cumulative}, PeriodDocuments{Invoice: true}},
 		{"confirmed bank invoice", []Invoice{bankConfirmed}, PeriodDocuments{Invoice: true}},
 		{"unconfirmed bank invoice", []Invoice{bankUnknown, bankPending, bankRejected, bankWithoutReceipt}, PeriodDocuments{}},
 		{"no records", nil, PeriodDocuments{}},

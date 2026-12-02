@@ -259,6 +259,20 @@ var invoiceNumberReference = regexp.MustCompile(`(?i)(?:^|[^\pL\pN])сч(?:[её
 var datedInvoiceReference = regexp.MustCompile(`(?i)(?:^|[^\pL\pN])сч(?:[её]т(?:у|а|ом)?)?\.?\s*(?:№|N(?:o)?\.?)?\s*([0-9][0-9A-Za-zА-Яа-я./_-]*)\s*от\s*([0-9]{1,2}\.[0-9]{1,2}\.[0-9]{4}|[0-9]{4}-[0-9]{2}-[0-9]{2})`)
 
 type receiptScope struct{ partyID, templateID, start, end string }
+
+func invoiceScope(invoice Invoice) receiptScope {
+	return receiptScope{invoice.CounterpartyID, invoice.TemplateID, invoice.PeriodStart, invoice.PeriodEnd}
+}
+
+func (scope receiptScope) wholeMonths() bool {
+	if !validDate(scope.start) || !validDate(scope.end) || scope.start > scope.end {
+		return false
+	}
+	start, _, _ := periodDates(scope.start[:7])
+	_, end, _ := periodDates(scope.end[:7])
+	return scope.start == start && scope.end == end
+}
+
 type paymentMatch struct {
 	classification string
 	scope          receiptScope
@@ -321,17 +335,33 @@ func matchPayment(s state, p Payment) paymentMatch {
 		return unknown
 	}
 	scopes := map[receiptScope]bool{}
+	var currentReferences []Invoice
 	for _, invoice := range s.Invoices {
 		party, ok := findParty(s, invoice.CounterpartyID)
 		if ok && party.INN == p.PayerINN && invoice.Number == reference.number && invoice.IssueDate == reference.date {
-			scopes[receiptScope{invoice.CounterpartyID, invoice.TemplateID, invoice.PeriodStart, invoice.PeriodEnd}] = true
+			scopes[invoiceScope(invoice)] = true
+			if invoice.IsCurrent {
+				currentReferences = append(currentReferences, invoice)
+			}
 		}
 	}
-	if len(scopes) == 0 {
+	if len(scopes) == 0 || len(periods) == 0 {
 		return unknown
 	}
-	if len(periods) == 0 {
-		return unknown
+	if len(currentReferences) == 1 {
+		scope := invoiceScope(currentReferences[0])
+		if scope.wholeMonths() && scope.start[:7] != scope.end[:7] {
+			// The current cumulative original supersedes its archived variants on this contract.
+			if p.CounterpartyID != "" && p.CounterpartyID != scope.partyID {
+				return unknown
+			}
+			for candidate := range scopes {
+				if candidate.partyID != scope.partyID || candidate.templateID != scope.templateID {
+					return unknown
+				}
+			}
+			return paymentMatch{classification: "rental", scope: scope, targets: currentReferences, canAdvance: true}
+		}
 	}
 	allPast := true
 	for scope := range scopes {
@@ -340,6 +370,16 @@ func matchPayment(s state, p Payment) paymentMatch {
 		}
 	}
 	if allPast {
+		// A cumulative bill may be registered after the service months it includes.
+		for _, invoice := range s.Invoices {
+			if invoice.IsCurrent {
+				for scope := range scopes {
+					if invoice.CounterpartyID == scope.partyID && invoice.TemplateID == scope.templateID && invoice.PeriodStart <= scope.end && scope.start <= invoice.PeriodEnd {
+						return paymentMatch{classification: "unclassified"}
+					}
+				}
+			}
+		}
 		return paymentMatch{classification: "historical"}
 	}
 	if len(scopes) != 1 {
@@ -352,25 +392,28 @@ func matchPayment(s state, p Payment) paymentMatch {
 	if p.CounterpartyID != "" && p.CounterpartyID != scope.partyID {
 		return unknown
 	}
-	if !validDate(scope.start) || !validDate(scope.end) {
-		return unknown
-	}
-	start, _, err := periodDates(scope.start[:7])
-	if err != nil || scope.start != start {
-		return unknown
-	}
-	_, end, err := periodDates(scope.end[:7])
-	if err != nil || scope.end != end {
+	if !scope.wholeMonths() {
 		return unknown
 	}
 	current := []Invoice{}
+	laterNonMonthly := false
 	for _, invoice := range s.Invoices {
 		if !invoice.IsCurrent || invoice.CounterpartyID != scope.partyID || invoice.TemplateID != scope.templateID {
 			continue
 		}
 		start, end, err := periodDates(invoice.Period)
 		if err != nil || invoice.PeriodStart != start || invoice.PeriodEnd != end {
-			return unknown
+			if !invoiceScope(invoice).wholeMonths() {
+				return unknown
+			}
+			if invoice.PeriodEnd < scope.start {
+				continue
+			}
+			if invoice.PeriodStart <= scope.end {
+				return paymentMatch{classification: "unclassified"}
+			}
+			laterNonMonthly = true
+			continue
 		}
 		current = append(current, invoice)
 	}
@@ -378,9 +421,9 @@ func matchPayment(s state, p Payment) paymentMatch {
 	if len(current) == 0 || scope.start[:7] < current[0].Period {
 		return unknown
 	}
-	matched := paymentMatch{classification: "rental", scope: scope, targets: []Invoice{}, canAdvance: true}
-	expected := scope.start[:7]
 	cumulative := scope.start[:7] != scope.end[:7]
+	matched := paymentMatch{classification: "rental", scope: scope, targets: []Invoice{}, canAdvance: cumulative || !laterNonMonthly}
+	expected := scope.start[:7]
 	for _, invoice := range current {
 		if invoice.Period < scope.start[:7] {
 			continue

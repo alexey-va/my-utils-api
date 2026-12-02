@@ -14,9 +14,10 @@ rounding. Client totals are previews; server values are authoritative.
 
 One invoice and its service act represent ONE receivable. Only `isCurrent=true`
 invoices contribute to totals. Archived/replaced versions remain downloadable.
-`templateId` distinguishes multiple contracts billed to one payer in a month. An
-existing current `(counterpartyId, templateId, period)` returns 409 rather than
-silently billing twice. Creating an invoice never sends it to the payer.
+`templateId` distinguishes multiple contracts billed to one payer in a month.
+Two current invoices for the same payer and contract cannot cover overlapping
+service dates. An issued cumulative invoice can be current when its monthly
+alternatives are archived. Creating an invoice never sends it to the payer.
 
 An owner can group legal payers under one tenant name and shared email.
 Invoices, contracts, bank matching and allocations keep their original legal
@@ -41,6 +42,8 @@ invoice first, then existing later invoices for the same template/contract.
 Archived cumulative invoices can establish the intended period without adding
 another charge: fund only a contiguous known monthly prefix of that range.
 Never skip unknown old obligations or guess between conflicting ranges.
+An explicit reference can pay a uniquely identified current cumulative invoice
+directly. Its archived alternatives for the same contract do not add charges.
 
 Own-account credits with the seller's exact nonempty INN remain in raw bank
 history for deduplication but never appear as rental receipts or allocations.
@@ -291,3 +294,18 @@ cause a retry. The bot can deliver direct messages once the owner opens it and
 presses Start. Manual sync establishes a new bank coverage scope; background
 refresh extends coverage only when the accessible accounts match the stored
 scope.
+
+## Operator reconciliation from a terminal
+
+An operator with existing access to the production API container can reconcile
+without an interactive web session. The command uses the single ready
+administrator and bank connection configured on the server.
+
+    ssh utils-vds 'docker exec myutils-api-vds /app/my-utils-api business-reconcile --sync'
+
+Without `--sync` the command reads the stored statement and checks its freshness
+against the current Moscow date. With `--sync` it imports booked credits via
+Tochka and extends coverage for the existing account scope. Use `--sync --from\nYYYY-MM-DD` to explicitly replace the scope and coverage window, for example\nafter changing the connected bank accounts. A failed refresh
+or an out-of-date statement returns a non-zero status. Use `--json` to include
+all imported bank credits, invoice references and service dates without account
+requisites.

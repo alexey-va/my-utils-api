@@ -134,6 +134,72 @@ func TestBusinessConflictingExactScopesRemainUnclassified(t *testing.T) {
 	}
 }
 
+func TestBusinessCurrentCumulativeInvoiceMatchesOnlyItsOwnPayments(t *testing.T) {
+	s := rentalState()
+	cumulativeSource(&s, "2026-09-01", "2026-12-31")
+	bill := s.Invoices[2]
+	bill.IsCurrent = true
+	monthlyVersion := s.Invoices[0]
+	monthlyVersion.IsCurrent, monthlyVersion.IssueDate = false, bill.IssueDate
+	next := rentalInvoice("january", "2027-01", "9", 10000)
+	s.Invoices = []Invoice{monthlyVersion, next, bill}
+
+	cumulative := rentalPayment("grouped", "2026-09-20", 45000, "по сч №1 от 16.09.2026")
+	january := rentalPayment("monthly", "2027-01-03", 7000, "по сч №9 от 01.01.2027")
+	s.Payments = []Payment{cumulative, january}
+	automaticAllocations(&s, s.Payments)
+	v := workspaceView(s, "all", "")
+	c := paymentViewByID(t, v.Payments, cumulative.ID)
+	j := paymentViewByID(t, v.Payments, january.ID)
+	if c.Classification != "rental" || len(c.Allocations) != 1 || c.Allocations[0].InvoiceID != bill.ID || c.AllocatedMinor != 40000 || c.AdvanceMinor != 5000 {
+		t.Fatalf("cumulative receipt = %+v", c)
+	}
+	if j.Classification != "rental" || len(j.Allocations) != 1 || j.Allocations[0].InvoiceID != next.ID || j.AllocatedMinor != 7000 || v.Summary.OutstandingMinor != 3000 {
+		t.Fatalf("next monthly receipt = %+v, outstanding = %d", j, v.Summary.OutstandingMinor)
+	}
+
+	// A similarly numbered archived document on another contract is a genuine conflict.
+	s.Invoices[0].TemplateID = "another-contract"
+	if got := matchPayment(s, cumulative); got.classification != "unclassified" {
+		t.Fatalf("conflicting contract selected: %+v", got)
+	}
+}
+
+func TestBusinessArchivedReferenceInsideCurrentCumulativeNeedsReview(t *testing.T) {
+	s := rentalState()
+	archived := s.Invoices[0]
+	archived.IsCurrent = false
+	bill := rentalInvoice("combined", "2026-11", "5", 40000)
+	bill.PeriodStart, bill.PeriodEnd = "2026-09-01", "2026-12-31"
+	s.Invoices = []Invoice{bill, archived}
+	p := rentalPayment("archived-reference", "2026-11-15", 10000, "по сч №1 от 01.09.2026")
+	got := matchPayment(s, p)
+	if got.classification != "unclassified" || len(got.targets) != 0 || got.canAdvance {
+		t.Fatalf("overlapping archive reference selected: %+v", got)
+	}
+}
+
+func TestBusinessCurrentServiceDatesCannotOverlapWithinContract(t *testing.T) {
+	s := rentalState()
+	bill := rentalInvoice("combined", "2026-07", "5", 20000)
+	bill.PeriodEnd = "2026-08-31"
+	s.Invoices = append(s.Invoices, bill)
+	if err := validateState(s); err != nil {
+		t.Fatalf("adjacent current service ranges: %v", err)
+	}
+	s.Invoices[2].PeriodEnd = "2026-09-01"
+	requireStatus(t, validateState(s), 409)
+	s.Invoices[2].IsCurrent = false
+	if err := validateState(s); err != nil {
+		t.Fatalf("overlapping archive: %v", err)
+	}
+	s.Invoices[2].IsCurrent, s.Invoices[2].TemplateID = true, "second-contract"
+	s.Counterparties[0].Templates = append(s.Counterparties[0].Templates, InvoiceTemplate{ID: "second-contract"})
+	if err := validateState(s); err != nil {
+		t.Fatalf("independent contracts: %v", err)
+	}
+}
+
 func TestBusinessHistoricalReferenceAndOutsideDateAreDistinct(t *testing.T) {
 	s := rentalState()
 	old := rentalInvoice("old", "2026-08", "7", 10000)

@@ -52,6 +52,13 @@ func main() {
 	slog.SetDefault(logger)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	if len(os.Args) >= 2 && os.Args[1] == "business-reconcile" {
+		if err := runBusinessReconcile(ctx, os.Args[2:], os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(ctx); err != nil {
 		logger.Error("application stopped", "error", err)
 		os.Exit(1)
