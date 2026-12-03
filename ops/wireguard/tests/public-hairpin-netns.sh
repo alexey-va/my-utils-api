@@ -165,6 +165,19 @@ ip route get 195.133.60.194 from 10.89.0.2 iif wg-users
 ip rule del priority 0 iif wg-users from 10.89.0.0/24 to 195.133.60.194/32 table 51889
 
 echo 'SAFE APPLY: local2, scoped unreachable1, then remove only old local0'
+ip link add awg-users type dummy
+ip link set awg-users up
+awg_selector=(iif awg-users from 10.90.0.0/24 to 195.133.60.194/32)
+ip rule add priority 0 "${awg_selector[@]}" table 51889 protocol 243
+ip rule add unreachable priority 1 "${awg_selector[@]}" protocol 243
+awg_rules() {
+  ip -j -details -4 rule show | python3 -c '
+import json, sys
+print(json.dumps([rule for rule in json.load(sys.stdin) if rule.get("iif") == "awg-users"]))
+'
+}
+awg_before=$(awg_rules)
+
 echo 'ACTUAL HELPER: foreign priority 0/1/2 refusal with unchanged rules/state'
 for priority in 0 1 2; do
   ip rule add priority "$priority" fwmark 0x701 lookup 12345 protocol 243
@@ -186,8 +199,18 @@ fi
 [[ $(ip -j -details -4 rule show) == "$rules_before" ]]
 [[ ! -e "$task_tmp/helper-state.json" ]]
 ip rule del priority 2 lookup local protocol kernel
+ip rule add priority 0 "${awg_selector[@]}" table 51986 protocol 243
+rules_before=$(ip -j -details -4 rule show)
+if helper start; then
+  echo 'ERROR: helper accepted a companion-like rule with the wrong table' >&2
+  exit 8
+fi
+[[ $(ip -j -details -4 rule show) == "$rules_before" ]]
+[[ ! -e "$task_tmp/helper-state.json" ]]
+ip rule del priority 0 "${awg_selector[@]}" table 51986 protocol 243
 helper plan
 helper start
+[[ $(awg_rules) == "$awg_before" ]]
 rules_before=$(ip -j -details -4 rule show)
 helper start
 [[ $(ip -j -details -4 rule show) == "$rules_before" ]]
@@ -248,6 +271,7 @@ exit_ns python3 "$task_tmp/client.py" tcp 195.133.60.194 22 success
 
 echo 'ROLLBACK: restore normal local lookup before dropping scoped rule'
 helper stop
+[[ $(awg_rules) == "$awg_before" ]]
 rules_before=$(ip -j -details -4 rule show)
 helper stop
 [[ $(ip -j -details -4 rule show) == "$rules_before" ]]

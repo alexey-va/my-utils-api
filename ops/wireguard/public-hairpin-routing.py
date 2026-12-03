@@ -67,11 +67,17 @@ def main():
                   {"priority": 2, "src": "all", "table": "local", "protocol": "kernel"}),
     }
     expected = {name: signature(definition[1]) for name, definition in definitions.items()}
+    compatible = set(expected.values())
+    if (clients, ingress, table) == ("10.89.0.0/24", "wg-users", 51889):
+        # AWG ingress owns its own disjoint rules at the same priorities.
+        awg_selector = {"src": "10.90.0.0/24", "dst": address, "iif": "awg-users", "protocol": "243"}
+        compatible.add(signature(dict(awg_selector, priority=0, table="51889")))
+        compatible.add(signature(dict(awg_selector, priority=1, action="unreachable")))
 
     def inspect():
         current = rules()
         for rule in current:
-            if rule["priority"] <= 2 and signature(rule) not in expected.values():
+            if rule["priority"] <= 2 and signature(rule) not in compatible:
                 raise ValueError(f"Refusing to replace an unrelated routing rule: {rule}")
         present = {name for name, sig in expected.items() if any(signature(r) == sig for r in current)}
         if "local" in present and not state_path.exists():
