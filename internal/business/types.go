@@ -105,6 +105,7 @@ type Payment struct {
 	Description      string `json:"description"`
 	AccountLabel     string `json:"accountLabel"`
 	Source           string `json:"source"`
+	BankConfirmed    bool   `json:"bankConfirmed,omitempty"`
 }
 type Bank struct {
 	Connected     bool   `json:"connected"`

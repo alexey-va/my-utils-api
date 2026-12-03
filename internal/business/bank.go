@@ -160,6 +160,7 @@ func (s *Service) sync(ctx context.Context, owner, from, to string, extend bool)
 		}
 		newPayments := []Payment{}
 		for _, payment := range payments {
+			payment.BankConfirmed = payment.Source == "tochka"
 			payment.CounterpartyID = uniquePayerID(*current, payment.PayerINN)
 			if exists, err := mergeExistingPayment(current, payment); err != nil {
 				return err
@@ -211,6 +212,7 @@ func mergeExistingPayment(current *state, incoming Payment) (bool, error) {
 		}
 		providerExisting, providerIncoming := existing, incoming
 		providerExisting.CounterpartyID, providerIncoming.CounterpartyID = "", ""
+		providerExisting.BankConfirmed, providerIncoming.BankConfirmed = false, false
 		if !reflect.DeepEqual(providerExisting, providerIncoming) {
 			return true, conflict("Сохранённый платёж содержит другие банковские данные; нужна ручная проверка")
 		}
@@ -220,8 +222,9 @@ func mergeExistingPayment(current *state, incoming Payment) (bool, error) {
 				return true, conflict("Связь платежа с плательщиком требует ручной проверки")
 			}
 			existing.CounterpartyID = matched
-			current.Payments[index] = existing
 		}
+		existing.BankConfirmed = existing.BankConfirmed || incoming.BankConfirmed
+		current.Payments[index] = existing
 		// An existing association is retained; enrichment never makes this an
 		// unseen credit or replays automatic allocations after a reversal.
 		return true, nil

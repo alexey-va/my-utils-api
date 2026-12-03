@@ -144,6 +144,7 @@ func (s *Service) Import(ctx context.Context, owner string, request ImportReques
 		paymentIDs := map[string]bool{}
 		newPayments := []Payment{}
 		for _, payment := range request.Payments {
+			payment.BankConfirmed = false
 			if paymentIDs[payment.ID] {
 				return conflict("Повторяется идентификатор платежа в импорте")
 			}

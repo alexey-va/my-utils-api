@@ -481,7 +481,7 @@ func TestBusinessBankSyncDeduplicatesAndDoesNotUndoReversal(t *testing.T) {
 		t.Fatal(err)
 	}
 	v, _ := s.Workspace(ctx, owner, "all", "")
-	if len(v.Payments) != 1 || len(v.Payments[0].Allocations) != 1 || !v.Summary.ReconciliationComplete {
+	if len(v.Payments) != 1 || !v.Payments[0].BankConfirmed || len(v.Payments[0].Allocations) != 1 || !v.Summary.ReconciliationComplete {
 		t.Fatalf("first sync = %#v", v.Summary)
 	}
 	if err := s.ReverseAllocation(ctx, owner, v.Payments[0].Allocations[0].ID); err != nil {
@@ -497,6 +497,26 @@ func TestBusinessBankSyncDeduplicatesAndDoesNotUndoReversal(t *testing.T) {
 	encoded, _ := json.Marshal(v)
 	if strings.Contains(string(encoded), "synthetic-token") {
 		t.Fatal("token leaked to client")
+	}
+}
+
+func TestImportedPaymentCannotClaimLiveBankConfirmation(t *testing.T) {
+	s, owner := testService(t, nil)
+	ctx := context.Background()
+	request := importFixture()
+	request.Payments[0].Source = "tochka"
+	request.Payments[0].BankConfirmed = true
+	if _, err := s.Import(ctx, owner, request); err != nil {
+		t.Fatal(err)
+	}
+	workspace, err := s.Workspace(ctx, owner, "all", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, payment := range workspace.Payments {
+		if payment.BankConfirmed {
+			t.Fatalf("imported payment %q reported as verified by the bank", payment.ID)
+		}
 	}
 }
 

@@ -118,6 +118,7 @@ type Dependencies struct {
 	WireGuard     WireGuardService
 	AgentMemory   AgentMemoryService
 	Business      BusinessService
+	BusinessPush  BusinessPushConfig
 	TelegramFiles TelegramFileService
 	Network       *NetworkProxy
 	Metrics       *observability.Metrics
@@ -134,7 +135,7 @@ type RefreshCookieConfig struct {
 type principalKey struct{}
 
 func NewRouter(dependencies Dependencies) http.Handler {
-	api := &API{auth: dependencies.Auth, settings: dependencies.Settings, workout: dependencies.Workout, health: dependencies.Health, wireGuard: dependencies.WireGuard, agentMemory: dependencies.AgentMemory, business: dependencies.Business, telegramFiles: dependencies.TelegramFiles, network: dependencies.Network, refreshCookie: dependencies.RefreshCookie}
+	api := &API{auth: dependencies.Auth, settings: dependencies.Settings, workout: dependencies.Workout, health: dependencies.Health, wireGuard: dependencies.WireGuard, agentMemory: dependencies.AgentMemory, business: dependencies.Business, businessPush: dependencies.BusinessPush, telegramFiles: dependencies.TelegramFiles, network: dependencies.Network, refreshCookie: dependencies.RefreshCookie}
 	router := chi.NewRouter()
 	router.Use(middleware.RequestID)
 	router.Use(middleware.Recoverer)
@@ -181,6 +182,7 @@ func NewRouter(dependencies Dependencies) http.Handler {
 		api.registerWireGuardAdminRoutes(admin)
 		api.registerAgentAdminRoutes(admin)
 		api.registerBusinessRoutes(admin)
+		api.registerBusinessPushRoutes(admin)
 	})
 	api.registerNetworkPublicRoutes(router)
 	router.NotFound(api.notFound)
@@ -197,6 +199,7 @@ type API struct {
 	wireGuard     WireGuardService
 	agentMemory   AgentMemoryService
 	business      BusinessService
+	businessPush  BusinessPushConfig
 	telegramFiles TelegramFileService
 	network       *NetworkProxy
 	refreshCookie RefreshCookieConfig

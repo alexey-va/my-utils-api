@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/alexey-va/my-utils-api/internal/business"
@@ -41,8 +42,7 @@ end
 return 0
 `)
 
-// Notifications sends updates for one business workspace to an authorized chat.
-// The caller controls opt-in and supplies a sender for plain text.
+// Notifications polls one authorized workspace and delivers to its enabled channels.
 type Notifications struct {
 	workspace func(context.Context, string, string, string) (business.Workspace, error)
 	syncBank  func(context.Context, string) (business.Bank, error)
@@ -51,12 +51,13 @@ type Notifications struct {
 	key       string
 	send      func(context.Context, string) error
 	ready     func(context.Context) bool
+	push      PaymentPush
 }
 
-func NewNotifications(service *business.Service, client redis.UniversalClient, owner string, send func(context.Context, string) error, ready func(context.Context) bool) *Notifications {
+func NewNotifications(service *business.Service, client redis.UniversalClient, owner string, send func(context.Context, string) error, ready func(context.Context) bool, push PaymentPush) *Notifications {
 	return &Notifications{
 		workspace: service.Workspace, syncBank: service.SyncRecent, redis: client,
-		owner: owner, key: "myutils:business-notifications:" + owner, send: send, ready: ready,
+		owner: owner, key: "myutils:business-notifications:" + owner, send: send, ready: ready, push: push,
 	}
 }
 
@@ -98,13 +99,6 @@ func (n *Notifications) check(ctx context.Context, now time.Time) error {
 		return fmt.Errorf("read business notification checkpoint: %w", err)
 	}
 	now = now.In(notificationZone)
-	if checkpoint[weeklyDateField] == "" {
-		// Start with the first scheduled report on or after the day of activation.
-		checkpoint[weeklyDateField] = weeklyReportTime(now.AddDate(0, 0, -1)).Format(time.DateOnly)
-		if err := n.redis.HSet(ctx, n.key, weeklyDateField, checkpoint[weeklyDateField]).Err(); err != nil {
-			return fmt.Errorf("initialize weekly report checkpoint: %w", err)
-		}
-	}
 	workspace, err := n.workspace(ctx, n.owner, "all", "")
 	if err != nil {
 		return fmt.Errorf("read workspace for business notifications: %w", err)
@@ -126,8 +120,27 @@ func (n *Notifications) check(ctx context.Context, now time.Time) error {
 		}
 		workspace = updated
 	}
+	var channels sync.WaitGroup
+	var pushErr, telegramErr error
+	if n.push != nil {
+		channels.Go(func() { pushErr = n.sendPaymentPushes(ctx, workspace, now) })
+	}
+	if n.send != nil {
+		telegramErr = n.sendTelegram(ctx, checkpoint, workspace, now, syncFailed)
+	}
+	channels.Wait()
+	return errors.Join(syncErr, pushErr, telegramErr)
+}
+
+func (n *Notifications) sendTelegram(ctx context.Context, checkpoint map[string]string, workspace business.Workspace, now time.Time, syncFailed bool) error {
+	if checkpoint[weeklyDateField] == "" {
+		// Start with the first scheduled report on or after the day of activation.
+		checkpoint[weeklyDateField] = weeklyReportTime(now.AddDate(0, 0, -1)).Format(time.DateOnly)
+		if err := n.redis.HSet(ctx, n.key, weeklyDateField, checkpoint[weeklyDateField]).Err(); err != nil {
+			return fmt.Errorf("initialize weekly report checkpoint: %w", err)
+		}
+	}
 	return errors.Join(
-		syncErr,
 		n.sendNewPayments(ctx, checkpoint, workspace, now, !syncFailed),
 		n.sendWeeklyReport(ctx, checkpoint, workspace, now, syncFailed),
 	)
@@ -156,11 +169,7 @@ func (n *Notifications) sendNewPayments(ctx context.Context, checkpoint map[stri
 	for i := len(workspace.Payments) - 1; i >= 0; i-- {
 		payment := workspace.Payments[i]
 		field := paymentFieldPrefix + payment.ID
-		if payment.Source != "tochka" || payment.Date < baseline || checkpoint[field] != "" {
-			continue
-		}
-		if payment.Classification == "historical" || payment.Classification == "outside_period" ||
-			payment.PayerINN != "" && payment.PayerINN == workspace.Seller.INN {
+		if !externalReceipt(payment, workspace.Seller.INN) || payment.Date < baseline || checkpoint[field] != "" {
 			continue
 		}
 		payer := parties[payment.CounterpartyID]
@@ -172,6 +181,11 @@ func (n *Notifications) sendNewPayments(ctx context.Context, checkpoint map[stri
 		}
 	}
 	return nil
+}
+
+func externalReceipt(payment business.PaymentView, sellerINN string) bool {
+	return payment.Source == "tochka" && payment.Classification != "historical" && payment.Classification != "outside_period" &&
+		(payment.PayerINN == "" || payment.PayerINN != sellerINN)
 }
 
 func paymentNotice(payment business.PaymentView, payer string) string {

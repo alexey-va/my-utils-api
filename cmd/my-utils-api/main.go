@@ -324,8 +324,12 @@ func run(ctx context.Context) error {
 		vpnTelegramRunner = telegram.NewRunner(vpnTelegramClient, vpnTelegramMenu, cfg.VPNTelegram.PollingEnabled)
 		defer vpnTelegramRunner.Close()
 	}
+	businessPush, err := configureBusinessPush(redisClient)
+	if err != nil {
+		return err
+	}
 	businessRunner, businessNotifications, err := configureBusinessTelegram(
-		cfg, telegramProxy, users, businessService, openRouterClient, redisClient,
+		cfg, telegramProxy, users, businessService, openRouterClient, redisClient, businessPush.Service,
 	)
 	if err != nil {
 		return err
@@ -336,8 +340,8 @@ func run(ctx context.Context) error {
 	router := httpapi.NewRouter(httpapi.Dependencies{
 		Auth: authService, Settings: runtimeSettings, Workout: workoutService, Health: healthService,
 		WireGuard: wireGuardService, AgentMemory: agentMemory, TelegramFiles: telegramFiles, Network: networkProxy,
-		Business: businessService,
-		Metrics:  metrics, CORS: cfg.CORS.AllowedOrigins,
+		Business: businessService, BusinessPush: businessPush,
+		Metrics: metrics, CORS: cfg.CORS.AllowedOrigins,
 		RefreshCookie: httpapi.RefreshCookieConfig{
 			Name: cfg.Session.RefreshCookieName, TTL: cfg.Session.RefreshTTL, Secure: cfg.Session.RefreshCookieSecure,
 		},
