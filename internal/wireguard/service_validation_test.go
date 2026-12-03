@@ -1,6 +1,7 @@
 package wireguard
 
 import (
+	"context"
 	"encoding/base64"
 	"math"
 	"strings"
@@ -108,6 +109,57 @@ func TestWireGuardInputValidators(t *testing.T) {
 	for _, key := range []string{"not-base64", base64.StdEncoding.EncodeToString(make([]byte, 31))} {
 		_, err := validatePublicKey(key)
 		assertBadRequest(t, err)
+	}
+}
+
+func TestCreateRelayRejectsInvalidAmneziaParameters(t *testing.T) {
+	t.Parallel()
+
+	request := CreateRelayRequest{
+		Name: "Test relay", PublicEndpoint: "vpn.example.test:51821", ClientCIDR: "10.90.0.128/25", ClientDNS: "10.90.0.1",
+	}
+	service := NewService(nil, nil)
+	for _, protocol := range []string{"", ProtocolWireGuard, "OTHER"} {
+		request.Protocol = protocol
+		request.AmneziaParameters = amneziaTestParameters()
+		_, err := service.CreateRelay(context.Background(), request)
+		assertBadRequest(t, err)
+	}
+	request.Protocol = ProtocolAmneziaWG
+	request.AmneziaParameters = nil
+	_, err := service.CreateRelay(context.Background(), request)
+	assertBadRequest(t, err)
+
+	for _, test := range []struct{ name, field, value string }{
+		{"missing key", "S4", ""},
+		{"unknown key", "PostUp", "123"},
+		{"integer overflow", "S3", "65536"},
+		{"negative integer", "S4", "-1"},
+		{"padded integer", "Jc", " 4"},
+		{"junk size order", "Jmin", "800"},
+		{"injection", "H1", "100-112\nPostUp = run"},
+		{"header overflow", "H1", "4294967296"},
+		{"header range order", "H2", "300-200"},
+		{"header range overlap", "H2", "110-120"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request.AmneziaParameters = amneziaTestParameters()
+			if test.value == "" {
+				delete(request.AmneziaParameters, test.field)
+			} else {
+				request.AmneziaParameters[test.field] = test.value
+			}
+			_, err := service.CreateRelay(context.Background(), request)
+			assertBadRequest(t, err)
+		})
+	}
+}
+
+func amneziaTestParameters() map[string]string {
+	return map[string]string{
+		"Jc": "4", "Jmin": "40", "Jmax": "70",
+		"S1": "24", "S2": "16", "S3": "8", "S4": "4",
+		"H1": "100-110", "H2": "200", "H3": "300-310", "H4": "4294967295",
 	}
 }
 

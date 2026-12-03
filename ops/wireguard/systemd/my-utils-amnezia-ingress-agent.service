@@ -1,0 +1,18 @@
+[Unit]
+Description=Converge my-utils AmneziaWG ingress peers and report heartbeat
+After=network-online.target awg-quick@awg-users.service
+Wants=network-online.target
+Requisite=awg-quick@awg-users.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/my-utils-amnezia-ingress-agent
+EnvironmentFile=/etc/my-utils/amnezia-ingress-agent.env
+TimeoutStartSec=45s
+RuntimeDirectory=my-utils-amnezia-ingress-agent
+RuntimeDirectoryMode=0700
+UMask=0077
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+NoNewPrivileges=true

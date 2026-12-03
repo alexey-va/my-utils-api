@@ -1,0 +1,9 @@
+[Unit]
+Description=Run my-utils AmneziaWG ingress agent every 15 seconds
+
+[Timer]
+OnCalendar=*-*-* *:*:00/15
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

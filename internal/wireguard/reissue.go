@@ -73,8 +73,12 @@ func (s *Service) reissuePeerCredentials(ctx context.Context, relayID, peerID st
 			return PeerCredentials{}, err
 		}
 	}
+	result, err := credentials(peer, relay, pair.PrivateKey, *relay.ServerPublicKey)
+	if err != nil {
+		return PeerCredentials{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return PeerCredentials{}, err
 	}
-	return credentials(peer, relay.Relay, pair.PrivateKey, *relay.ServerPublicKey)
+	return result, nil
 }

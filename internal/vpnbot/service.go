@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"html"
 	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -31,6 +32,7 @@ type Messenger interface {
 }
 
 type WireGuard interface {
+	ListRelays(context.Context) ([]wireguard.Relay, error)
 	ListPeers(context.Context, string, string) ([]wireguard.Peer, error)
 	CreatePeer(context.Context, string, wireguard.CreatePeerRequest) (wireguard.PeerCredentials, error)
 	Credentials(context.Context, string, string) (wireguard.PeerCredentials, error)
@@ -80,6 +82,7 @@ type Service struct {
 type pendingRename struct {
 	PeerID    string
 	RelayID   string
+	Protocol  string
 	MessageID int
 }
 
@@ -112,7 +115,7 @@ func (s *Service) Name() string { return "vpn-telegram-menu" }
 func (s *Service) Warm(ctx context.Context) error {
 	userCommands := []telegram.BotCommand{
 		{Command: "start", Description: "Открыть VPN-меню или отправить заявку"},
-		{Command: "tunnels", Description: "Мои туннели"},
+		{Command: "tunnels", Description: "Мои устройства"},
 		{Command: "help", Description: "Инструкция по установке"},
 	}
 	if err := s.bot.SetMyCommands(ctx, userCommands); err != nil {
@@ -169,11 +172,9 @@ func (s *Service) ensureAdminCommands(ctx context.Context, adminID int64) {
 	}
 	s.commandMu.Unlock()
 	commands := []telegram.BotCommand{
-		{Command: "start", Description: "Открыть админ-меню VPN"},
-		{Command: "admin", Description: "Администрирование доступа"},
-		{Command: "preview", Description: "Пройти полный цикл нового пользователя"},
-		{Command: "tunnels", Description: "Мои туннели без лимита"},
-		{Command: "help", Description: "Инструкция по установке"},
+		{Command: "start", Description: "Главное меню администратора"},
+		{Command: "tunnels", Description: "Мои устройства"},
+		{Command: "help", Description: "Как подключить VPN"},
 	}
 	if err := s.bot.SetMyCommandsForChat(ctx, adminID, commands); err != nil {
 		slog.WarnContext(ctx, "VPN bot admin command menu setup failed", "admin_id", adminID, "error", err)
@@ -329,11 +330,11 @@ func (s *Service) dispatchApproved(ctx context.Context, user User, message teleg
 	case text == "/start", text == "/menu", text == "vpn:home", text == "":
 		return s.sendHome(ctx, user)
 	case text == "/help", text == "vpn:help":
-		return s.sendHelp(ctx, user.ChatID)
+		return s.sendHelp(ctx, user.ChatID, "")
 	case text == "/tunnels", text == "vpn:list":
 		return s.sendTunnelList(ctx, user)
-	case text == "vpn:create":
-		return s.createTunnel(ctx, user)
+	case text == "vpn:create", message.Callback && strings.HasPrefix(text, "vpn:create:"):
+		return s.createTunnel(ctx, user, text)
 	case strings.HasPrefix(text, "vpn:peer:"):
 		messageID := 0
 		if message.Callback {
@@ -368,28 +369,23 @@ func (s *Service) sendHome(ctx context.Context, user User) error {
 		return err
 	}
 	text := fmt.Sprintf("<b>VPN</b>\nТуннелей: <code>%s</code>", s.tunnelCountLabel(user, len(owned)))
-	buttons := "Мои туннели:vpn:list,➕ Новый туннель:vpn:create;📖 Установка:vpn:help"
+	buttons := "➕ Новый туннель:vpn:create;Мои устройства:vpn:list;Как подключиться:vpn:help"
 	_, err = s.bot.SendHTMLMessage(ctx, user.ChatID, text, buttons)
 	return err
 }
 
-func (s *Service) sendHelp(ctx context.Context, chatID int64) error {
-	text := `<b>Как подключить WireGuard</b>
-
-<b>iPhone / iPad</b>
-1. Установи <a href="https://apps.apple.com/app/wireguard/id1441195209">WireGuard</a>.
-2. Нажми «Добавить туннель» → «Создать из QR-кода» и отсканируй QR с другого экрана.
-3. Либо открой присланный файл <code>.conf</code> через WireGuard.
-
-<b>Android</b>
-1. Установи <a href="https://play.google.com/store/apps/details?id=com.wireguard.android">WireGuard</a>.
-2. Нажми <code>+</code> → «Сканировать QR-код» или импортируй файл <code>.conf</code>.
-
-<b>Компьютер</b>
-Скачай официальный клиент на <a href="https://www.wireguard.com/install/">wireguard.com/install</a> и импортируй <code>.conf</code>.
-
-Конфигурация содержит приватный ключ. Не пересылай файл и QR другим людям.`
-	_, err := s.bot.SendHTMLMessage(ctx, chatID, text, "Мои туннели:vpn:list,Меню:vpn:home")
+func (s *Service) sendHelp(ctx context.Context, chatID int64, protocol string) error {
+	const wgApp = `<a href="https://www.wireguard.com/install/">WireGuard</a>`
+	const awgApp = `<a href="https://docs.amnezia.org/ru/documentation/instructions/use-amneziawg-app/">AmneziaWG</a>`
+	app := wgApp + " или " + awgApp + " — протокол указан в карточке устройства"
+	switch protocol {
+	case wireguard.ProtocolWireGuard:
+		app = wgApp
+	case wireguard.ProtocolAmneziaWG:
+		app = awgApp
+	}
+	text := "<b>Как подключить VPN</b>\n\n1. Установи " + app + ".\n2. В приложении добавь туннель из присланного файла <code>.conf</code>. На телефоне также можно отсканировать QR с другого экрана.\n3. Включи туннель.\n\nФайл и QR содержат приватный ключ. Храни их у себя."
+	_, err := s.bot.SendHTMLMessage(ctx, chatID, text, "Мои устройства:vpn:list,Главное меню:vpn:home")
 	return err
 }
 
@@ -399,49 +395,138 @@ func (s *Service) sendTunnelList(ctx context.Context, user User) error {
 		return err
 	}
 	if len(owned) == 0 {
-		_, err := s.bot.SendHTMLMessage(ctx, user.ChatID, "Туннелей пока нет.", "➕ Создать:vpn:create,Меню:vpn:home")
+		_, err := s.bot.SendHTMLMessage(ctx, user.ChatID, "<b>Мои устройства</b>\nСоздай туннель для первого устройства.", "➕ Новый туннель:vpn:create;Главное меню:vpn:home")
 		return err
 	}
 	rows := make([]string, 0, len(owned)+1)
 	for _, ownership := range owned {
 		if peer, ok := peers[ownership.PeerID]; ok {
-			rows = append(rows, fmt.Sprintf("%s:vpn:peer:%s", buttonText(peer.Name), peer.ID))
+			rows = append(rows, fmt.Sprintf("%s · %s:vpn:peer:%s", buttonText(peer.Name), protocolLabel(ownership.Protocol), peer.ID))
 		}
 	}
-	rows = append(rows, "Меню:vpn:home")
-	_, err = s.bot.SendHTMLMessage(ctx, user.ChatID, fmt.Sprintf("<b>Мои туннели</b>\n<code>%s</code>", s.tunnelCountLabel(user, len(owned))), strings.Join(rows, ";"))
+	rows = append(rows, "Главное меню:vpn:home")
+	_, err = s.bot.SendHTMLMessage(ctx, user.ChatID, fmt.Sprintf("<b>Мои устройства</b>\nТуннелей: <code>%s</code>", s.tunnelCountLabel(user, len(owned))), strings.Join(rows, ";"))
 	return err
 }
 
-func (s *Service) createTunnel(ctx context.Context, user User) error {
+func (s *Service) createTunnel(ctx context.Context, user User, callback string) error {
 	owned, err := s.store.OwnedPeers(ctx, user.TelegramUserID)
 	if err != nil {
 		return err
 	}
-	unlimited := s.admins[user.TelegramUserID]
-	if !unlimited && len(owned) >= user.PeerLimit {
-		_, err := s.bot.SendHTMLMessage(ctx, user.ChatID, "Достигнут лимит туннелей. Администратор может увеличить его.", "Мои туннели:vpn:list")
+	if !s.admins[user.TelegramUserID] && len(owned) >= user.PeerLimit {
+		_, err := s.bot.SendHTMLMessage(ctx, user.ChatID, "Достигнут лимит туннелей. Администратор может увеличить его.", "Мои устройства:vpn:list")
 		return err
 	}
+	relays, err := s.wg.ListRelays(ctx)
+	if err != nil {
+		return err
+	}
+	options, ambiguous := tunnelRelays(relays, s.config.RelayID)
+	if callback == "vpn:create" && len(options) == 1 && !ambiguous {
+		return s.createTunnelOnRelay(ctx, user, options[0])
+	}
+	if callback != "vpn:create" {
+		for _, relay := range options {
+			if callback == createRelayCallback(relay) {
+				return s.createTunnelOnRelay(ctx, user, relay)
+			}
+		}
+		_, err := s.bot.SendHTMLMessage(ctx, user.ChatID, "Этот вариант подключения больше недоступен. Открой главное меню и выбери туннель заново.", "Главное меню:vpn:home")
+		return err
+	}
+	if len(options) == 0 {
+		_, err := s.bot.SendHTMLMessage(ctx, user.ChatID, "Сервер VPN ещё не готов. Попробуй создать туннель позже.", "Главное меню:vpn:home")
+		return err
+	}
+	prompt := "<b>Новый туннель</b>\nВ каком приложении будешь подключаться?"
+	if ambiguous {
+		slog.WarnContext(ctx, "VPN bot found multiple AmneziaWG relays for its WireGuard endpoint", "relay_id", s.config.RelayID)
+		prompt = "<b>Новый туннель</b>\nСейчас можно создать туннель WireGuard. AmneziaWG временно недоступен."
+	}
+	var rows []string
+	for _, relay := range options {
+		rows = append(rows, protocolLabel(relay.Protocol)+":"+createRelayCallback(relay))
+	}
+	rows = append(rows, "Отмена:vpn:home")
+	_, err = s.bot.SendHTMLMessage(ctx, user.ChatID, prompt, strings.Join(rows, ";"))
+	return err
+}
+
+func tunnelRelays(relays []wireguard.Relay, primaryID string) (options []wireguard.Relay, ambiguous bool) {
+	var host string
+	for _, relay := range relays {
+		if strings.EqualFold(relay.ID, primaryID) && relay.Protocol == wireguard.ProtocolWireGuard && relayInitialized(relay) {
+			options = append(options, relay)
+			host = endpointHost(relay.PublicEndpoint)
+			break
+		}
+	}
+	if host == "" {
+		return nil, false
+	}
+	for _, relay := range relays {
+		if relay.Protocol != wireguard.ProtocolAmneziaWG || !relayInitialized(relay) || endpointHost(relay.PublicEndpoint) != host {
+			continue
+		}
+		if len(options) == 2 {
+			return options[:1], true
+		}
+		options = append(options, relay)
+	}
+	return options, false
+}
+
+func relayInitialized(relay wireguard.Relay) bool {
+	return relay.ServerPublicKey != nil && strings.TrimSpace(*relay.ServerPublicKey) != ""
+}
+
+func endpointHost(endpoint string) string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(endpoint))
+	if err != nil {
+		return ""
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String()
+	}
+	return strings.ToLower(strings.TrimSuffix(host, "."))
+}
+
+func createRelayCallback(relay wireguard.Relay) string {
+	return "vpn:create:" + relay.Protocol + ":" + relay.ID
+}
+
+func protocolLabel(protocol string) string {
+	switch protocol {
+	case wireguard.ProtocolWireGuard:
+		return "WireGuard"
+	case wireguard.ProtocolAmneziaWG:
+		return "AmneziaWG"
+	default:
+		return "VPN"
+	}
+}
+
+func (s *Service) createTunnelOnRelay(ctx context.Context, user User, relay wireguard.Relay) error {
 	suffix, err := s.newTunnelSuffix()
 	if err != nil {
 		return fmt.Errorf("generate VPN tunnel name: %w", err)
 	}
 	name := tunnelName(suffix)
 	disabled := false
-	credentials, err := s.wg.CreatePeer(ctx, s.config.RelayID, wireguard.CreatePeerRequest{Name: name, Category: "VPN bot", Enabled: &disabled})
+	credentials, err := s.wg.CreatePeer(ctx, relay.ID, wireguard.CreatePeerRequest{Name: name, Category: "VPN bot", Enabled: &disabled})
 	if err != nil {
 		return err
 	}
-	if err := s.store.AddOwnership(ctx, user.TelegramUserID, s.config.RelayID, credentials.Peer.ID, unlimited); err != nil {
+	if err := s.store.AddOwnership(ctx, user.TelegramUserID, relay.ID, credentials.Peer.ID, s.admins[user.TelegramUserID]); err != nil {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		cleanupErr := s.wg.DeletePeer(cleanupCtx, s.config.RelayID, credentials.Peer.ID)
+		cleanupErr := s.wg.DeletePeer(cleanupCtx, relay.ID, credentials.Peer.ID)
 		cancel()
 		if cleanupErr != nil {
 			return errors.Join(err, fmt.Errorf("delete unowned disabled WireGuard peer: %w", cleanupErr))
 		}
 		if errors.Is(err, ErrPeerLimitReached) {
-			_, sendErr := s.bot.SendHTMLMessage(ctx, user.ChatID, "Достигнут лимит туннелей. Администратор может увеличить его.", "Мои туннели:vpn:list")
+			_, sendErr := s.bot.SendHTMLMessage(ctx, user.ChatID, "Достигнут лимит туннелей. Администратор может увеличить его.", "Мои устройства:vpn:list")
 			return sendErr
 		}
 		if errors.Is(err, ErrAccessNotApproved) {
@@ -450,11 +535,11 @@ func (s *Service) createTunnel(ctx context.Context, user User) error {
 		}
 		return err
 	}
-	if _, err := s.bot.SendHTMLMessage(ctx, user.ChatID, fmt.Sprintf("<b>Туннель создан</b>\n%s · <code>%s</code>", html.EscapeString(credentials.Peer.Name), html.EscapeString(credentials.Peer.AssignedIP)), ""); err != nil {
+	if _, err := s.bot.SendHTMLMessage(ctx, user.ChatID, fmt.Sprintf("<b>Туннель создан</b>\n%s · %s · <code>%s</code>", html.EscapeString(credentials.Peer.Name), protocolLabel(relay.Protocol), html.EscapeString(credentials.Peer.AssignedIP)), ""); err != nil {
 		slog.WarnContext(ctx, "VPN bot tunnel-created message failed", "peer_id", credentials.Peer.ID, "error", err)
 	}
 	s.notifyAdminsOfTunnelMutation(ctx, user, credentials.Peer, "создан")
-	return s.deliverCredentials(ctx, user, credentials)
+	return s.deliverCredentials(ctx, user, credentials, relay.Protocol)
 }
 
 func (s *Service) sendPeer(ctx context.Context, user User, peerID string, messageID int) error {
@@ -470,7 +555,7 @@ func (s *Service) sendPeer(ctx context.Context, user User, peerID string, messag
 		if peer.ID != peerID {
 			continue
 		}
-		text, buttons := peerCard(peer)
+		text, buttons := peerCard(peer, owner.Protocol)
 		if messageID > 0 {
 			return s.bot.EditHTMLMessageWithButtons(ctx, user.ChatID, messageID, text, buttons)
 		}
@@ -485,7 +570,7 @@ func (s *Service) beginRename(ctx context.Context, user User, peerID string, mes
 	if err != nil {
 		return s.notOwned(ctx, user.ChatID)
 	}
-	pending := pendingRename{PeerID: peerID, RelayID: owner.RelayID, MessageID: messageID}
+	pending := pendingRename{PeerID: peerID, RelayID: owner.RelayID, Protocol: owner.Protocol, MessageID: messageID}
 	text, buttons := renamePrompt(peerID, "")
 	if messageID > 0 {
 		if err := s.bot.EditHTMLMessageWithButtons(ctx, user.ChatID, messageID, text, buttons); err != nil {
@@ -527,7 +612,7 @@ func (s *Service) renameTunnel(ctx context.Context, user User, pending pendingRe
 		}
 	}
 	s.clearPendingRename(user.TelegramUserID)
-	text, buttons := peerCard(peer)
+	text, buttons := peerCard(peer, pending.Protocol)
 	if pending.MessageID > 0 {
 		return s.bot.EditHTMLMessageWithButtons(ctx, user.ChatID, pending.MessageID, text, buttons)
 	}
@@ -563,13 +648,13 @@ func (s *Service) clearPendingRename(userID int64) {
 	s.renameMu.Unlock()
 }
 
-func peerCard(peer wireguard.Peer) (string, string) {
+func peerCard(peer wireguard.Peer, protocol string) (string, string) {
 	handshake := "ещё не подключался"
 	if peer.LatestHandshakeAt != nil {
 		handshake = peer.LatestHandshakeAt.Local().Format("02.01 15:04")
 	}
-	text := fmt.Sprintf("<b>%s</b>\nIP: <code>%s</code>\nСтатус: <code>%s</code>\nПоследнее подключение: %s", html.EscapeString(peer.Name), html.EscapeString(peer.AssignedIP), enabledLabel(peer.Enabled), handshake)
-	buttons := fmt.Sprintf("✏️ Переименовать:vpn:rename:%s;QR:vpn:qr:%s,Файл .conf:vpn:config:%s;📊 Статистика:vpn:stats:%s;♻️ Перевыпустить:vpn:reissue-confirm:%s,🗑 Удалить:vpn:delete-confirm:%s;Назад:vpn:list", peer.ID, peer.ID, peer.ID, peer.ID, peer.ID, peer.ID)
+	text := fmt.Sprintf("<b>%s</b>\nПротокол: %s\nIP: <code>%s</code>\nСтатус: <code>%s</code>\nПоследнее подключение: %s", html.EscapeString(peer.Name), protocolLabel(protocol), html.EscapeString(peer.AssignedIP), enabledLabel(peer.Enabled), handshake)
+	buttons := fmt.Sprintf("Скачать .conf:vpn:config:%[1]s,QR-код:vpn:qr:%[1]s;Переименовать:vpn:rename:%[1]s,Статистика:vpn:stats:%[1]s;Перевыпустить:vpn:reissue-confirm:%[1]s,Удалить:vpn:delete-confirm:%[1]s;Мои устройства:vpn:list", peer.ID)
 	return text, buttons
 }
 
@@ -599,7 +684,7 @@ func (s *Service) sendConfig(ctx context.Context, user User, peerID string) erro
 		s.completeEvent(ctx, eventID, "CONFIG_DELIVERY_FAILED", details)
 		return err
 	}
-	if err := s.deliverDocument(ctx, eventID, user, credentials, "WireGuard-конфигурация. Не пересылай её другим людям."); err != nil {
+	if err := s.deliverDocument(ctx, eventID, user, credentials, owner.Protocol); err != nil {
 		if !errors.Is(err, errTelegramDeliveryUnknown) {
 			return err
 		}
@@ -632,7 +717,7 @@ func (s *Service) sendQR(ctx context.Context, user User, peerID string) error {
 		s.completeEvent(ctx, eventID, "CONFIG_DELIVERY_FAILED", details)
 		return err
 	}
-	if err := s.deliverPhoto(ctx, eventID, user, png, "Сканируй в WireGuard. QR содержит приватный ключ — не пересылай его."); err != nil {
+	if err := s.deliverPhoto(ctx, eventID, user, png, owner.Protocol); err != nil {
 		if !errors.Is(err, errTelegramDeliveryUnknown) {
 			return err
 		}
@@ -679,7 +764,7 @@ func (s *Service) reissue(ctx context.Context, user User, peerID string) error {
 	if _, err := s.bot.SendHTMLMessage(ctx, user.ChatID, "Туннель перевыпущен. Отправляю новый QR и файл.", ""); err != nil {
 		slog.WarnContext(ctx, "VPN bot reissue confirmation message failed", "peer_id", peerID, "error", err)
 	}
-	return s.deliverCredentials(ctx, user, credentials)
+	return s.deliverCredentials(ctx, user, credentials, owner.Protocol)
 }
 
 func (s *Service) confirmDelete(ctx context.Context, user User, peerID string) error {
@@ -701,7 +786,7 @@ func (s *Service) deleteTunnel(ctx context.Context, user User, peerID string) er
 	if err != nil {
 		return err
 	}
-	if _, err := s.bot.SendHTMLMessage(ctx, user.ChatID, "Туннель удалён.", "Мои туннели:vpn:list,Создать новый:vpn:create"); err != nil {
+	if _, err := s.bot.SendHTMLMessage(ctx, user.ChatID, "Туннель удалён.", "Мои устройства:vpn:list,Создать новый:vpn:create"); err != nil {
 		slog.WarnContext(ctx, "VPN bot delete confirmation message failed after commit", "peer_id", peerID, "error", err)
 	}
 	s.notifyAdminsOfTunnelMutation(ctx, user, peer, "удалён")
@@ -736,7 +821,7 @@ func (s *Service) adminRecipients(userID int64) []int64 {
 	return result
 }
 
-func (s *Service) deliverCredentials(ctx context.Context, user User, credentials wireguard.PeerCredentials) error {
+func (s *Service) deliverCredentials(ctx context.Context, user User, credentials wireguard.PeerCredentials, protocol string) error {
 	png, err := qrcode.Encode(credentials.ClientConfig, qrcode.Medium, 768)
 	qrDelivered := false
 	var deliveryErrors []error
@@ -747,7 +832,7 @@ func (s *Service) deliverCredentials(ctx context.Context, user User, credentials
 		if beginErr != nil {
 			deliveryErrors = append(deliveryErrors, beginErr)
 			slog.ErrorContext(ctx, "VPN bot QR delivery authorization failed after tunnel mutation", "peer_id", credentials.Peer.ID, "error", beginErr)
-		} else if sendErr := s.deliverPhoto(ctx, eventID, user, png, "QR содержит приватный ключ. Не пересылай его."); sendErr != nil {
+		} else if sendErr := s.deliverPhoto(ctx, eventID, user, png, protocol); sendErr != nil {
 			slog.ErrorContext(ctx, "VPN bot QR delivery failed after tunnel mutation", "peer_id", credentials.Peer.ID, "error", sendErr)
 		} else {
 			qrDelivered = true
@@ -758,7 +843,7 @@ func (s *Service) deliverCredentials(ctx context.Context, user User, credentials
 	if beginErr != nil {
 		deliveryErrors = append(deliveryErrors, beginErr)
 		slog.ErrorContext(ctx, "VPN bot config delivery authorization failed after tunnel mutation", "peer_id", credentials.Peer.ID, "error", beginErr)
-	} else if sendErr := s.deliverDocument(ctx, eventID, user, credentials, "WireGuard-конфигурация"); sendErr != nil {
+	} else if sendErr := s.deliverDocument(ctx, eventID, user, credentials, protocol); sendErr != nil {
 		slog.ErrorContext(ctx, "VPN bot config file delivery failed after tunnel mutation", "peer_id", credentials.Peer.ID, "error", sendErr)
 	} else {
 		documentDelivered = true
@@ -775,7 +860,7 @@ func (s *Service) deliverCredentials(ctx context.Context, user User, credentials
 				buttons = "Обновить:vpn:home"
 			} else if errorsContain(deliveryErrors, pgx.ErrNoRows) {
 				message = "Туннель готов, но больше не привязан к аккаунту. Обнови список туннелей."
-				buttons = "Мои туннели:vpn:list"
+				buttons = "Мои устройства:vpn:list"
 			} else if hasNonDeliveryError(deliveryErrors) {
 				message = "Туннель готов, но временная ошибка проверки доступа помешала отправить QR и файл. Их можно запросить позже."
 			}
@@ -783,7 +868,7 @@ func (s *Service) deliverCredentials(ctx context.Context, user User, credentials
 		_, _ = s.bot.SendHTMLMessage(ctx, user.ChatID, message, buttons)
 		return nil
 	}
-	if err := s.sendHelp(ctx, user.ChatID); err != nil {
+	if err := s.sendHelp(ctx, user.ChatID, protocol); err != nil {
 		slog.WarnContext(ctx, "VPN bot help delivery failed after credentials were delivered", "peer_id", credentials.Peer.ID, "error", err)
 	}
 	return nil
@@ -807,8 +892,9 @@ func hasNonDeliveryError(values []error) bool {
 	return false
 }
 
-func (s *Service) deliverPhoto(ctx context.Context, eventID string, user User, png []byte, caption string) error {
+func (s *Service) deliverPhoto(ctx context.Context, eventID string, user User, png []byte, protocol string) error {
 	details := map[string]any{"format": "qr"}
+	caption := "Отсканируй QR в приложении " + protocolLabel(protocol) + ". Код содержит приватный ключ."
 	if err := s.bot.SendPhoto(ctx, user.ChatID, png, caption); err != nil {
 		s.completeEvent(ctx, eventID, "CONFIG_DELIVERY_UNKNOWN", details)
 		return errors.Join(errTelegramDeliveryUnknown, err)
@@ -817,8 +903,9 @@ func (s *Service) deliverPhoto(ctx context.Context, eventID string, user User, p
 	return nil
 }
 
-func (s *Service) deliverDocument(ctx context.Context, eventID string, user User, credentials wireguard.PeerCredentials, caption string) error {
+func (s *Service) deliverDocument(ctx context.Context, eventID string, user User, credentials wireguard.PeerCredentials, protocol string) error {
 	details := map[string]any{"format": "conf"}
+	caption := "Импортируй файл в приложение " + protocolLabel(protocol) + ". Файл содержит приватный ключ."
 	if err := s.bot.SendDocument(ctx, user.ChatID, []byte(credentials.ClientConfig), credentials.FileName, "text/plain", caption); err != nil {
 		s.completeEvent(ctx, eventID, "CONFIG_DELIVERY_UNKNOWN", details)
 		return errors.Join(errTelegramDeliveryUnknown, err)
@@ -862,8 +949,16 @@ func (s *Service) dispatchAdmin(ctx context.Context, message telegram.InboundMes
 		s.clearPendingRename(message.UserID)
 	}
 	switch {
-	case text == "/admin", text == "vpn:admin:home":
-		_, err := s.bot.SendHTMLMessage(ctx, message.ChatID, "<b>VPN · администрирование</b>\nДоступ выдаётся только после твоего решения.", "Мои туннели:vpn:home;Новые заявки:vpn:admin:pending;Все пользователи:vpn:admin:users;🧪 Проверить как новичок:vpn:admin:preview")
+	case text == "/admin", text == "/menu", text == "vpn:home", text == "vpn:admin:home":
+		owned, err := s.store.OwnedPeers(ctx, message.UserID)
+		if err != nil {
+			return err
+		}
+		title := fmt.Sprintf("<b>VPN · меню администратора</b>\nМои туннели: <code>%d · без лимита</code>", len(owned))
+		_, err = s.bot.SendHTMLMessage(ctx, message.ChatID, title, "➕ Новый туннель:vpn:create;Мои устройства:vpn:list;Заявки и пользователи:vpn:admin:pending;Справка и проверка:vpn:admin:more")
+		return err
+	case text == "vpn:admin:more":
+		_, err := s.bot.SendHTMLMessage(ctx, message.ChatID, "<b>Справка и проверка</b>", "Как подключить VPN:vpn:help;Проверить как новичок:vpn:admin:preview;Главное меню:vpn:admin:home")
 		return err
 	case text == "/preview", text == "vpn:admin:preview":
 		s.clearPendingRename(message.UserID)
@@ -930,12 +1025,19 @@ func (s *Service) sendAdminUsers(ctx context.Context, chatID int64, pendingOnly 
 		rows = append(rows, fmt.Sprintf("%s:vpn:admin:user:%d", label, user.TelegramUserID))
 	}
 	count := len(rows)
-	rows = append(rows, "Назад:vpn:admin:home")
 	title := "Все пользователи"
 	if pendingOnly {
 		title = "Новые заявки"
+		rows = append(rows, "Все пользователи:vpn:admin:users")
+	} else {
+		rows = append(rows, "Новые заявки:vpn:admin:pending")
 	}
-	_, err = s.bot.SendHTMLMessage(ctx, chatID, fmt.Sprintf("<b>%s</b>\nНайдено: <code>%d</code>", title, count), strings.Join(rows, ";"))
+	rows = append(rows, "Главное меню:vpn:admin:home")
+	text := fmt.Sprintf("<b>%s</b> · %d", title, count)
+	if pendingOnly && count == 0 {
+		text = "<b>Новые заявки</b>\nПока никто не ждёт одобрения."
+	}
+	_, err = s.bot.SendHTMLMessage(ctx, chatID, text, strings.Join(rows, ";"))
 	return err
 }
 
@@ -1034,7 +1136,7 @@ func (s *Service) adminSetLimit(ctx context.Context, inbound telegram.InboundMes
 }
 
 func (s *Service) notOwned(ctx context.Context, chatID int64) error {
-	_, err := s.bot.SendHTMLMessage(ctx, chatID, "Туннель не найден или принадлежит другому пользователю.", "Мои туннели:vpn:list")
+	_, err := s.bot.SendHTMLMessage(ctx, chatID, "Туннель не найден или принадлежит другому пользователю.", "Мои устройства:vpn:list")
 	return err
 }
 
@@ -1047,11 +1149,11 @@ func (s *Service) tunnelCountLabel(user User, count int) string {
 
 func adminTunnelCommand(text string) bool {
 	switch text {
-	case "/tunnels", "/help", "/menu", "vpn:home", "vpn:list", "vpn:create", "vpn:help":
+	case "/tunnels", "/help", "vpn:list", "vpn:create", "vpn:help":
 		return true
 	}
 	for _, prefix := range []string{
-		"vpn:peer:", "vpn:config:", "vpn:qr:", "vpn:stats:",
+		"vpn:create:", "vpn:peer:", "vpn:config:", "vpn:qr:", "vpn:stats:",
 		"vpn:rename:", "vpn:rename-cancel:",
 		"vpn:reissue-confirm:", "vpn:reissue:", "vpn:delete-confirm:", "vpn:delete:",
 	} {

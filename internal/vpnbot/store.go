@@ -49,6 +49,7 @@ type User struct {
 type PeerOwnership struct {
 	PeerID    string
 	RelayID   string
+	Protocol  string
 	CreatedAt time.Time
 }
 
@@ -364,16 +365,30 @@ type rowsQuerier interface {
 	Query(context.Context, string, ...any) (pgx.Rows, error)
 }
 
+const ownedPeersForUser = `SELECT owner.peer_id::text,peer.relay_id::text,relay.protocol,owner.created_at
+	FROM wireguard_vpn_bot_peer_owners owner
+	JOIN wireguard_peers peer ON peer.id=owner.peer_id
+	JOIN wireguard_relays relay ON relay.id=peer.relay_id
+	WHERE owner.telegram_user_id=$1`
+
+const ownedPeerByID = ownedPeersForUser + ` AND owner.peer_id=$2::uuid`
+
+func scanOwnership(source scanner) (PeerOwnership, error) {
+	var owner PeerOwnership
+	err := source.Scan(&owner.PeerID, &owner.RelayID, &owner.Protocol, &owner.CreatedAt)
+	return owner, err
+}
+
 func queryOwnedPeers(ctx context.Context, source rowsQuerier, telegramUserID int64) ([]PeerOwnership, error) {
-	rows, err := source.Query(ctx, `SELECT owner.peer_id::text,peer.relay_id::text,owner.created_at FROM wireguard_vpn_bot_peer_owners owner JOIN wireguard_peers peer ON peer.id=owner.peer_id WHERE owner.telegram_user_id=$1 ORDER BY owner.created_at,owner.peer_id`, telegramUserID)
+	rows, err := source.Query(ctx, ownedPeersForUser+` ORDER BY owner.created_at,owner.peer_id`, telegramUserID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	result := make([]PeerOwnership, 0)
 	for rows.Next() {
-		var owner PeerOwnership
-		if err := rows.Scan(&owner.PeerID, &owner.RelayID, &owner.CreatedAt); err != nil {
+		owner, err := scanOwnership(rows)
+		if err != nil {
 			return nil, err
 		}
 		result = append(result, owner)
@@ -433,9 +448,7 @@ func (s *Store) AddOwnership(ctx context.Context, telegramUserID int64, relayID,
 }
 
 func (s *Store) Ownership(ctx context.Context, telegramUserID int64, peerID string) (PeerOwnership, error) {
-	var owner PeerOwnership
-	err := s.pool.QueryRow(ctx, `SELECT owner.peer_id::text,peer.relay_id::text,owner.created_at FROM wireguard_vpn_bot_peer_owners owner JOIN wireguard_peers peer ON peer.id=owner.peer_id WHERE owner.telegram_user_id=$1 AND owner.peer_id=$2::uuid`, telegramUserID, peerID).Scan(&owner.PeerID, &owner.RelayID, &owner.CreatedAt)
-	return owner, err
+	return scanOwnership(s.pool.QueryRow(ctx, ownedPeerByID, telegramUserID, peerID))
 }
 
 // BeginApprovedDelivery records a credential-delivery attempt at the same
@@ -455,8 +468,8 @@ func (s *Store) BeginApprovedDelivery(ctx context.Context, telegramUserID int64,
 	if status != StatusApproved {
 		return PeerOwnership{}, "", ErrAccessNotApproved
 	}
-	var owner PeerOwnership
-	if err := tx.QueryRow(ctx, `SELECT owner.peer_id::text,peer.relay_id::text,owner.created_at FROM wireguard_vpn_bot_peer_owners owner JOIN wireguard_peers peer ON peer.id=owner.peer_id WHERE owner.telegram_user_id=$1 AND owner.peer_id=$2::uuid`, telegramUserID, peerID).Scan(&owner.PeerID, &owner.RelayID, &owner.CreatedAt); err != nil {
+	owner, err := scanOwnership(tx.QueryRow(ctx, ownedPeerByID, telegramUserID, peerID))
+	if err != nil {
 		return PeerOwnership{}, "", err
 	}
 	eventID, err := createAuditEvent(ctx, tx, telegramUserID, telegramUserID, "CONFIG_DELIVERY_ATTEMPTED", peerID, map[string]any{"format": clean(format, 16)})

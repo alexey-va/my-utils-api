@@ -2,11 +2,18 @@ package wireguard
 
 import "time"
 
+const (
+	ProtocolWireGuard = "WIREGUARD"
+	ProtocolAmneziaWG = "AMNEZIAWG"
+)
+
 type CreateRelayRequest struct {
-	Name           string `json:"name"`
-	PublicEndpoint string `json:"publicEndpoint"`
-	ClientCIDR     string `json:"clientCidr"`
-	ClientDNS      string `json:"clientDns"`
+	Name              string            `json:"name"`
+	PublicEndpoint    string            `json:"publicEndpoint"`
+	ClientCIDR        string            `json:"clientCidr"`
+	ClientDNS         string            `json:"clientDns"`
+	Protocol          string            `json:"protocol,omitempty"`
+	AmneziaParameters map[string]string `json:"amneziaParameters,omitempty"`
 }
 
 type UpdateExitPreferenceRequest struct {
@@ -96,6 +103,7 @@ type Relay struct {
 	PublicEndpoint   string        `json:"publicEndpoint"`
 	ClientCIDR       string        `json:"clientCidr"`
 	ClientDNS        string        `json:"clientDns"`
+	Protocol         string        `json:"protocol"`
 	InterfaceName    string        `json:"interfaceName"`
 	ServerPublicKey  *string       `json:"serverPublicKey"`
 	DesiredRevision  int64         `json:"desiredRevision"`

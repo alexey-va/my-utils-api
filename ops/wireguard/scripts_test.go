@@ -141,6 +141,13 @@ printf '%s\n' 'rtt min/avg/max/mdev = 2.000/2.500/3.000/0.100 ms'
 	}
 }
 
+func TestAmneziaIngressAgent(t *testing.T) {
+	output, err := run(t, "", "python3", "-B", "tests/amnezia-ingress-agent.py")
+	if err != nil {
+		t.Fatalf("AmneziaWG ingress agent tests failed: %v\n%s", err, output)
+	}
+}
+
 func TestGeoPrefixRendererProducesDeterministicAtomicTransaction(t *testing.T) {
 	output, err := run(t, "31.13.24.0/21\n5.255.192.0/18\n5.255.192.0/18\n", "python3", "render-geo-prefixes.py", "--minimum-prefixes", "2", "--maximum-prefixes", "10")
 	if err != nil {

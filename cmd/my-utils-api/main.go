@@ -59,6 +59,13 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) == 2 && os.Args[1] == "wireguard-register-amneziawg" {
+		if err := runWireGuardRegisterAmneziaWG(ctx, os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(ctx); err != nil {
 		logger.Error("application stopped", "error", err)
 		os.Exit(1)

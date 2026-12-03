@@ -28,7 +28,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const relayColumns = `id::text,name,public_endpoint,client_cidr,client_dns,interface_name,agent_token_hash,server_public_key,desired_revision,applied_revision,last_seen_at,routing_mode,ru_prefix_count,routing_updated_at,routing_healthy,routing_checked_at,exit_health,exit_preference,direct_probe_target,direct_packet_loss_percent,direct_average_rtt_ms,veesp_probe_target,veesp_packet_loss_percent,veesp_average_rtt_ms,route_quality_updated_at,created_at,updated_at`
+const relayColumns = `id::text,name,public_endpoint,client_cidr,client_dns,protocol,amnezia_parameters,interface_name,agent_token_hash,server_public_key,desired_revision,applied_revision,last_seen_at,routing_mode,ru_prefix_count,routing_updated_at,routing_healthy,routing_checked_at,exit_health,exit_preference,direct_probe_target,direct_packet_loss_percent,direct_average_rtt_ms,veesp_probe_target,veesp_packet_loss_percent,veesp_average_rtt_ms,route_quality_updated_at,created_at,updated_at`
 const defaultPeerCategory = "Пользовательские"
 
 var defaultPeerCategories = []string{defaultPeerCategory, "Служебные"}
@@ -52,6 +52,7 @@ func NewService(pool *pgxpool.Pool, cipher *CredentialsCipher) *Service {
 
 type relayRecord struct {
 	Relay
+	AmneziaParameters                          map[string]string
 	TokenHash                                  string
 	DirectTarget, VeespTarget                  *string
 	DirectLoss, DirectRTT, VeespLoss, VeespRTT *float64
@@ -65,6 +66,7 @@ func scanRelay(source row, now time.Time) (relayRecord, error) {
 	var value relayRecord
 	err := source.Scan(
 		&value.ID, &value.Name, &value.PublicEndpoint, &value.ClientCIDR, &value.ClientDNS,
+		&value.Protocol, &value.AmneziaParameters,
 		&value.InterfaceName, &value.TokenHash, &value.ServerPublicKey, &value.DesiredRevision,
 		&value.AppliedRevision, &value.LastSeenAt, &value.RoutingMode, &value.RUPrefixCount,
 		&value.RoutingUpdatedAt, &value.RoutingHealthy, &value.RoutingCheckedAt, &value.ExitHealthJSON, &value.ExitPreference,
@@ -127,6 +129,21 @@ func (s *Service) CreateRelay(ctx context.Context, body CreateRelayRequest) (Cre
 	if err != nil {
 		return CreatedRelay{}, err
 	}
+	protocol, interfaceName := body.Protocol, "wg-users"
+	switch protocol {
+	case "", ProtocolWireGuard:
+		protocol = ProtocolWireGuard
+		if body.AmneziaParameters != nil {
+			return CreatedRelay{}, badRequest("AmneziaWG parameters require the AMNEZIAWG protocol")
+		}
+	case ProtocolAmneziaWG:
+		if err := validateAmneziaParameters(body.AmneziaParameters); err != nil {
+			return CreatedRelay{}, badRequest(err.Error())
+		}
+		interfaceName = "awg-users"
+	default:
+		return CreatedRelay{}, badRequest("Relay protocol must be WIREGUARD or AMNEZIAWG")
+	}
 	token, err := generateToken()
 	if err != nil {
 		return CreatedRelay{}, err
@@ -144,7 +161,10 @@ func (s *Service) CreateRelay(ctx context.Context, body CreateRelayRequest) (Cre
 		return CreatedRelay{}, conflict("Relay name already exists")
 	}
 	now := s.now()
-	record, err := scanRelay(tx.QueryRow(ctx, `INSERT INTO wireguard_relays(id,name,public_endpoint,client_cidr,client_dns,interface_name,agent_token_hash,created_at,updated_at) VALUES(gen_random_uuid(),$1,$2,$3,$4,'wg-users',$5,$6,$6) RETURNING `+relayColumns, name, endpoint, cidr.String(), dns, tokenHash(token), now), now)
+	record, err := scanRelay(tx.QueryRow(ctx, `
+		INSERT INTO wireguard_relays(id,name,public_endpoint,client_cidr,client_dns,protocol,amnezia_parameters,interface_name,agent_token_hash,created_at,updated_at)
+		VALUES(gen_random_uuid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$9)
+		RETURNING `+relayColumns, name, endpoint, cidr.String(), dns, protocol, body.AmneziaParameters, interfaceName, tokenHash(token), now), now)
 	if err != nil {
 		var postgresError *pgconn.PgError
 		if errors.As(err, &postgresError) && postgresError.Code == "23505" && postgresError.ConstraintName == "idx_wireguard_relays_name_ci" {
@@ -566,10 +586,14 @@ func (s *Service) CreatePeer(ctx context.Context, relayID string, body CreatePee
 			return PeerCredentials{}, err
 		}
 	}
+	result, err := credentials(peer, relay, pair.PrivateKey, *relay.ServerPublicKey)
+	if err != nil {
+		return PeerCredentials{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return PeerCredentials{}, err
 	}
-	return credentials(peer, relay.Relay, pair.PrivateKey, *relay.ServerPublicKey)
+	return result, nil
 }
 
 func (s *Service) Credentials(ctx context.Context, relayID, peerID string) (PeerCredentials, error) {
@@ -591,11 +615,11 @@ func (s *Service) Credentials(ctx context.Context, relayID, peerID string) (Peer
 	if err != nil {
 		return PeerCredentials{}, err
 	}
-	return credentials(peer, relay.Relay, private, *relay.ServerPublicKey)
+	return credentials(peer, relay, private, *relay.ServerPublicKey)
 }
 
-func credentials(peer peerRecord, relay Relay, private, serverPublic string) (PeerCredentials, error) {
-	config, err := RenderClientConfig(private, peer.AssignedIP, relay.ClientDNS, serverPublic, relay.PublicEndpoint)
+func credentials(peer peerRecord, relay relayRecord, private, serverPublic string) (PeerCredentials, error) {
+	config, err := renderClientConfig(private, peer.AssignedIP, relay.ClientDNS, serverPublic, relay.PublicEndpoint, relay.AmneziaParameters)
 	if err != nil {
 		return PeerCredentials{}, err
 	}
@@ -797,6 +821,9 @@ func (s *Service) UpdateExitPreference(ctx context.Context, relayID string, body
 	}
 	if err != nil {
 		return Relay{}, err
+	}
+	if relay.Protocol == ProtocolAmneziaWG {
+		return Relay{}, conflict("Exit preference is managed by the WireGuard relay")
 	}
 	if preference != "AUTO" {
 		if relay.ExitHealth == nil || relay.ExitHealth.CheckedAt.After(s.now().Add(5*time.Second)) || s.now().Sub(relay.ExitHealth.CheckedAt) > 45*time.Second {

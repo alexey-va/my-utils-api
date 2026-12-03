@@ -140,7 +140,7 @@ Agent model, `openrouter.transcription-model`, retry policy, recent memory,
 compaction threshold and reminders are runtime settings in PostgreSQL. Change
 existing values only through `PUT /api/admin/settings/{key}` and read them back.
 
-### WireGuard self-service bot
+### WireGuard and AmneziaWG self-service bot
 
 The optional VPN bot uses a separate Telegram bot token and polling runner in
 the same API process. It is a deterministic menu application: it never invokes
@@ -148,8 +148,8 @@ OpenRouter, the workout agent, or free-text tool selection.
 
 - A new private-chat user submits an access request. Every configured admin is
   notified and must approve or reject it explicitly.
-- Approved users can create, list, rename, reissue and delete only their own tunnels,
-  download forwardable `.conf` files and QR codes, and view 30-day traffic totals.
+- Approved users can choose WireGuard or AmneziaWG when both relays are available,
+  manage only their own tunnels, download a `.conf` or QR code, and view 30-day traffic totals.
   Generated tunnel and `.conf` names use short lowercase `snake_case` compatible
   with WireGuard for Android.
 - Configured admins are notified after another user creates or deletes a tunnel.

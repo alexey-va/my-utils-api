@@ -220,7 +220,9 @@ func (f *fakeRepository) CompleteEvent(_ context.Context, eventID, action string
 }
 
 type fakeWireGuard struct {
+	relays        []wireguard.Relay
 	created       int
+	createdRelays []string
 	createdNames  []string
 	createdStates []bool
 	renamed       []string
@@ -235,11 +237,20 @@ type fakeWireGuard struct {
 	peers         []wireguard.Peer
 }
 
+func (f *fakeWireGuard) ListRelays(context.Context) ([]wireguard.Relay, error) {
+	if f.relays == nil {
+		key := "server"
+		return []wireguard.Relay{{ID: "relay", Protocol: wireguard.ProtocolWireGuard, PublicEndpoint: "vpn.example:51820", ServerPublicKey: &key}}, nil
+	}
+	return f.relays, nil
+}
+
 func (f *fakeWireGuard) ListPeers(context.Context, string, string) ([]wireguard.Peer, error) {
 	return append([]wireguard.Peer(nil), f.peers...), nil
 }
-func (f *fakeWireGuard) CreatePeer(_ context.Context, _ string, request wireguard.CreatePeerRequest) (wireguard.PeerCredentials, error) {
+func (f *fakeWireGuard) CreatePeer(_ context.Context, relayID string, request wireguard.CreatePeerRequest) (wireguard.PeerCredentials, error) {
 	f.created++
+	f.createdRelays = append(f.createdRelays, relayID)
 	f.createdNames = append(f.createdNames, request.Name)
 	enabled := true
 	if request.Enabled != nil {
@@ -301,6 +312,10 @@ type fakeMessenger struct {
 	edits        []editedMessage
 	photos       int
 	documents    int
+	photoCaption string
+	fileCaption  string
+	fileName     string
+	fileContent  string
 	photoErr     error
 	documentErr  error
 	commands     []telegram.BotCommand
@@ -330,12 +345,14 @@ func (f *fakeMessenger) EditHTMLMessageWithButtons(_ context.Context, chatID int
 	f.edits = append(f.edits, editedMessage{chatID: chatID, messageID: messageID, text: text, buttons: buttons})
 	return nil
 }
-func (f *fakeMessenger) SendPhoto(context.Context, int64, []byte, string) error {
+func (f *fakeMessenger) SendPhoto(_ context.Context, _ int64, _ []byte, caption string) error {
 	f.photos++
+	f.photoCaption = caption
 	return f.photoErr
 }
-func (f *fakeMessenger) SendDocument(context.Context, int64, []byte, string, string, string) error {
+func (f *fakeMessenger) SendDocument(_ context.Context, _ int64, content []byte, name, _ string, caption string) error {
 	f.documents++
+	f.fileContent, f.fileName, f.fileCaption = string(content), name, caption
 	return f.documentErr
 }
 func (f *fakeMessenger) SetMyCommands(_ context.Context, commands []telegram.BotCommand) error {
@@ -348,6 +365,23 @@ func (f *fakeMessenger) SetMyCommandsForChat(_ context.Context, chatID int64, co
 	}
 	f.chatCommands[chatID] = append([]telegram.BotCommand(nil), commands...)
 	return nil
+}
+
+func buttonCallback(t *testing.T, buttons, label string) string {
+	t.Helper()
+	rows, err := telegram.ParseButtons(buttons)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		for _, button := range row {
+			if button.Text == label {
+				return button.CallbackData
+			}
+		}
+	}
+	t.Fatalf("button %q missing from %q", label, buttons)
+	return ""
 }
 
 func TestAccessRequestRequiresAdminApproval(t *testing.T) {
@@ -393,14 +427,33 @@ func TestAdminStartOpensAdminMenuWithoutCreatingApplication(t *testing.T) {
 	if err := service.Dispatch(context.Background(), telegram.InboundMessage{ChatID: 7, UserID: 7, ChatType: "private", Text: "/start"}); err != nil {
 		t.Fatal(err)
 	}
-	if len(repo.users) != 0 || len(bot.messages) != 1 || !strings.Contains(bot.messages[0], "администрирование") {
+	if len(repo.users) != 0 || len(bot.messages) != 1 || !strings.Contains(bot.messages[0], "меню администратора") {
 		t.Fatalf("users=%#v messages=%#v", repo.users, bot.messages)
 	}
-	if len(bot.chatCommands[7]) != 5 || bot.chatCommands[7][1].Command != "admin" || bot.chatCommands[7][2].Command != "preview" || bot.chatCommands[7][3].Command != "tunnels" {
+	if commands := bot.chatCommands[7]; len(commands) != 3 || commands[0].Command != "start" || commands[1].Command != "tunnels" || commands[2].Command != "help" {
 		t.Fatalf("admin commands=%#v", bot.chatCommands)
 	}
-	if !strings.Contains(bot.buttons[0], "vpn:home") {
-		t.Fatalf("admin home buttons=%#v", bot.buttons)
+	home := bot.buttons[0]
+	if buttonCallback(t, home, "➕ Новый туннель") != "vpn:create" || buttonCallback(t, home, "Мои устройства") != "vpn:list" || strings.Contains(home, "vpn:admin:preview") {
+		t.Fatalf("admin home buttons=%q", home)
+	}
+	openButton := func(buttons, label string) {
+		t.Helper()
+		if err := service.Dispatch(context.Background(), telegram.InboundMessage{ChatID: 7, UserID: 7, ChatType: "private", Callback: true, Text: buttonCallback(t, buttons, label)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	openButton(home, "Заявки и пользователи")
+	if !strings.Contains(bot.messages[1], "Пока никто не ждёт одобрения") {
+		t.Fatalf("pending requests=%q", bot.messages[1])
+	}
+	openButton(bot.buttons[1], "Все пользователи")
+	if buttonCallback(t, bot.buttons[2], "Новые заявки") != "vpn:admin:pending" {
+		t.Fatal("all users lost the link back to applications")
+	}
+	openButton(home, "Справка и проверка")
+	if buttonCallback(t, bot.buttons[3], "Проверить как новичок") != "vpn:admin:preview" || buttonCallback(t, bot.buttons[3], "Как подключить VPN") != "vpn:help" {
+		t.Fatalf("secondary actions=%q", bot.buttons[3])
 	}
 }
 
@@ -496,7 +549,7 @@ func TestAdminCanRunTheCompleteNewUserFlowInOneChat(t *testing.T) {
 	if err := service.Dispatch(context.Background(), message); err != nil {
 		t.Fatal(err)
 	}
-	if _, exists := repo.users[testUserID]; wg.deleted != 1 || exists || !strings.Contains(bot.messages[len(bot.messages)-1], "администрирование") {
+	if _, exists := repo.users[testUserID]; wg.deleted != 1 || exists || !strings.Contains(bot.messages[len(bot.messages)-1], "меню администратора") {
 		t.Fatalf("deleted=%d userExists=%v messages=%#v", wg.deleted, exists, bot.messages)
 	}
 
@@ -504,7 +557,7 @@ func TestAdminCanRunTheCompleteNewUserFlowInOneChat(t *testing.T) {
 	if err := service.Dispatch(context.Background(), message); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(bot.messages[len(bot.messages)-1], "администрирование") {
+	if !strings.Contains(bot.messages[len(bot.messages)-1], "меню администратора") {
 		t.Fatalf("preview did not end: messages=%#v", bot.messages)
 	}
 }
@@ -512,14 +565,26 @@ func TestAdminCanRunTheCompleteNewUserFlowInOneChat(t *testing.T) {
 func TestAdminCreatesOwnTunnelsWithoutTheUserPeerLimit(t *testing.T) {
 	t.Parallel()
 	repo := &fakeRepository{}
-	wg := &fakeWireGuard{}
+	key := "server"
+	wg := &fakeWireGuard{relays: []wireguard.Relay{
+		{ID: "relay", Protocol: wireguard.ProtocolWireGuard, PublicEndpoint: "vpn.example:51820", ServerPublicKey: &key},
+		{ID: "awg", Protocol: wireguard.ProtocolAmneziaWG, PublicEndpoint: "vpn.example:51821", ServerPublicKey: &key},
+	}}
 	bot := &fakeMessenger{}
 	service := NewService(Config{RelayID: "relay", AdminUserIDs: []int64{7}}, repo, wg, bot)
-	message := telegram.InboundMessage{ChatID: 7, UserID: 7, ChatType: "private", FirstName: "Admin", Text: "vpn:create"}
+	message := telegram.InboundMessage{ChatID: 7, UserID: 7, ChatType: "private", FirstName: "Admin", Callback: true}
 
-	for range 3 {
+	for _, protocol := range []string{"WireGuard", "AmneziaWG", "WireGuard"} {
+		message.Text = "vpn:create"
 		if err := service.Dispatch(context.Background(), message); err != nil {
 			t.Fatal(err)
+		}
+		message.Text = buttonCallback(t, bot.buttons[len(bot.buttons)-1], protocol)
+		if err := service.Dispatch(context.Background(), message); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(bot.fileCaption, protocol) || !strings.Contains(bot.photoCaption, protocol) {
+			t.Fatalf("delivery for %s described the wrong app: %q, %q", protocol, bot.fileCaption, bot.photoCaption)
 		}
 	}
 
@@ -528,6 +593,11 @@ func TestAdminCreatesOwnTunnelsWithoutTheUserPeerLimit(t *testing.T) {
 	}
 	if wg.created != 3 || len(repo.owners[7]) != 3 || bot.photos != 3 || bot.documents != 3 {
 		t.Fatalf("created=%d owners=%#v photos=%d documents=%d", wg.created, repo.owners[7], bot.photos, bot.documents)
+	}
+	for i, wantRelay := range []string{"relay", "awg", "relay"} {
+		if wg.createdRelays[i] != wantRelay || repo.owners[7][i].RelayID != wantRelay {
+			t.Fatalf("tunnel %d created on %s and owned on %s, want %s", i, wg.createdRelays[i], repo.owners[7][i].RelayID, wantRelay)
+		}
 	}
 	for _, value := range bot.messages {
 		if strings.Contains(value, "Достигнут лимит") {
@@ -541,6 +611,50 @@ func TestAdminCreatesOwnTunnelsWithoutTheUserPeerLimit(t *testing.T) {
 	}
 	if !strings.Contains(bot.messages[len(bot.messages)-1], "без лимита") {
 		t.Fatalf("admin tunnel count=%q", bot.messages[len(bot.messages)-1])
+	}
+}
+
+func TestProtocolSelectionRechecksTheRelayBehindTheButton(t *testing.T) {
+	t.Parallel()
+	key := "server"
+	primary := wireguard.Relay{ID: "relay", Protocol: wireguard.ProtocolWireGuard, PublicEndpoint: "VPN.Example.:51820", ServerPublicKey: &key}
+	awg := wireguard.Relay{ID: "awg", Protocol: wireguard.ProtocolAmneziaWG, PublicEndpoint: "vpn.example:51821", ServerPublicKey: &key}
+	foreign, waiting := awg, awg
+	foreign.ID, foreign.PublicEndpoint = "other", "other.example:51821"
+	waiting.ID, waiting.ServerPublicKey = "waiting", nil
+	wg := &fakeWireGuard{relays: []wireguard.Relay{foreign, waiting, awg, primary}}
+	repo := &fakeRepository{users: map[int64]User{42: {Status: StatusApproved, PeerLimit: 2}}}
+	bot := &fakeMessenger{}
+	service := NewService(Config{RelayID: "relay"}, repo, wg, bot)
+	press := func(action string, callback bool) {
+		t.Helper()
+		if err := service.Dispatch(context.Background(), telegram.InboundMessage{ChatID: 42, UserID: 42, ChatType: "private", Text: action, Callback: callback}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	press("vpn:create", true)
+	awgButton := buttonCallback(t, bot.buttons[0], "AmneziaWG")
+	wgButton := buttonCallback(t, bot.buttons[0], "WireGuard")
+	press(awgButton, false)
+	press(createRelayCallback(foreign), true)
+	press(createRelayCallback(waiting), true)
+	press(strings.Replace(awgButton, wireguard.ProtocolAmneziaWG, wireguard.ProtocolWireGuard, 1), true)
+	wg.relays[2].ID = "replacement"
+	press(awgButton, true)
+	wg.relays = append(wg.relays, awg)
+	press(awgButton, true)
+	press("vpn:create", true)
+	if wg.created != 0 || bot.documents != 0 || len(repo.owners[42]) != 0 {
+		t.Fatalf("stale, ambiguous or forged choice created %d peers and sent %d files", wg.created, bot.documents)
+	}
+	lastButtons := bot.buttons[len(bot.buttons)-1]
+	if buttonCallback(t, lastButtons, "WireGuard") != wgButton || strings.Contains(lastButtons, "AmneziaWG") {
+		t.Fatalf("ambiguous matches offered %q", lastButtons)
+	}
+	press(wgButton, true)
+	if wg.created != 1 || wg.createdRelays[0] != primary.ID || repo.owners[42][0].RelayID != primary.ID {
+		t.Fatalf("configured WireGuard relay lost after ambiguous AmneziaWG matches: created=%v", wg.createdRelays)
 	}
 }
 

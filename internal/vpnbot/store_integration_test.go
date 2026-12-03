@@ -2,6 +2,7 @@ package vpnbot
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
@@ -10,9 +11,105 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alexey-va/my-utils-api/internal/telegram"
+	"github.com/alexey-va/my-utils-api/internal/wireguard"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+func TestBotCreatesAndRedownloadsBothProtocolProfiles(t *testing.T) {
+	pool, ctx := vpnBotTestPool(t)
+	userID := time.Now().UnixNano() & 0x3fffffffffffffff
+	store := NewStore(pool)
+	t.Cleanup(func() {
+		_, _ = pool.Exec(ctx, `DELETE FROM wireguard_vpn_bot_audit_events WHERE target_telegram_user_id=$1`, userID)
+		_, _ = pool.Exec(ctx, `DELETE FROM wireguard_vpn_bot_users WHERE telegram_user_id=$1`, userID)
+	})
+	if _, _, err := store.RequestAccess(ctx, Identity{TelegramUserID: userID, ChatID: userID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApproveUser(ctx, userID, 7); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SetPeerLimit(ctx, userID, 7, 2); err != nil {
+		t.Fatal(err)
+	}
+	key := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	cipher, err := wireguard.NewCredentialsCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wg := wireguard.NewService(pool, cipher)
+	host := fmt.Sprintf("dual-%d.example", userID)
+	profiles := []wireguard.CreateRelayRequest{
+		{Protocol: wireguard.ProtocolWireGuard, PublicEndpoint: host + ":51820", ClientCIDR: "10.89.0.0/29"},
+		{Protocol: wireguard.ProtocolAmneziaWG, PublicEndpoint: host + ":51821", ClientCIDR: "10.90.0.0/29",
+			AmneziaParameters: map[string]string{"Jc": "4", "Jmin": "40", "Jmax": "70", "S1": "24", "S2": "16", "S3": "8", "S4": "4", "H1": "101", "H2": "202", "H3": "303", "H4": "404"}},
+	}
+	var relays []wireguard.Relay
+	for _, profile := range profiles {
+		profile.Name, profile.ClientDNS = profile.Protocol+" "+host, "1.1.1.1"
+		relay, err := wg.CreateRelay(ctx, profile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_, _ = pool.Exec(ctx, `DELETE FROM wireguard_peers WHERE relay_id=$1::uuid`, relay.ID)
+			_, _ = pool.Exec(ctx, `DELETE FROM wireguard_relays WHERE id=$1::uuid`, relay.ID)
+		})
+		if err := wg.Heartbeat(ctx, relay.ID, wireguard.Heartbeat{ServerPublicKey: key, PublicEndpoint: relay.PublicEndpoint}); err != nil {
+			t.Fatal(err)
+		}
+		relays = append(relays, relay.Relay)
+	}
+	bot := &fakeMessenger{}
+	service := NewService(Config{RelayID: relays[0].ID}, store, wg, bot)
+	press := func(action string) {
+		t.Helper()
+		if err := service.Dispatch(ctx, telegram.InboundMessage{ChatID: userID, UserID: userID, ChatType: "private", Text: action, Callback: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var files []string
+	for _, relay := range relays {
+		protocol := protocolLabel(relay.Protocol)
+		press("vpn:create")
+		press(buttonCallback(t, bot.buttons[len(bot.buttons)-1], protocol))
+		if !strings.HasSuffix(bot.fileName, ".conf") || !strings.Contains(bot.fileContent, "Endpoint = "+relay.PublicEndpoint+"\n") || !strings.Contains(bot.fileCaption, protocol) || !strings.Contains(bot.photoCaption, protocol) {
+			t.Fatalf("profile for %s did not deliver this relay's .conf and QR", protocol)
+		}
+		if hasAWG := strings.Contains(bot.fileContent, "\nJc = 4\n"); hasAWG != (relay.Protocol == wireguard.ProtocolAmneziaWG) {
+			t.Fatalf("wrong profile format for %s", protocol)
+		}
+		files = append(files, bot.fileContent)
+	}
+	press("vpn:create")
+	if bot.documents != 2 || !strings.Contains(bot.messages[len(bot.messages)-1], "Достигнут лимит") {
+		t.Fatal("mixed protocols must count toward one owner limit")
+	}
+	owners, err := store.OwnedPeers(ctx, userID)
+	if err != nil || len(owners) != 2 {
+		t.Fatalf("owners=%v error=%v", owners, err)
+	}
+	press("vpn:list")
+	devices := bot.buttons[len(bot.buttons)-1]
+	for i, owner := range owners {
+		protocol := protocolLabel(relays[i].Protocol)
+		if owner.RelayID != relays[i].ID || owner.Protocol != relays[i].Protocol || !strings.Contains(devices, protocol+":vpn:peer:"+owner.PeerID) {
+			t.Fatalf("device missing its relay or protocol: owner=%v", owner)
+		}
+		press("vpn:peer:" + owner.PeerID)
+		if !strings.Contains(bot.messages[len(bot.messages)-1], "Протокол: "+protocol) {
+			t.Fatalf("device detail missing %s", protocol)
+		}
+		card := bot.buttons[len(bot.buttons)-1]
+		press(buttonCallback(t, card, "Скачать .conf"))
+		press(buttonCallback(t, card, "QR-код"))
+		if bot.documents != 3+i || bot.photos != 3+i || bot.fileContent != files[i] || !strings.Contains(bot.fileCaption, protocol) || !strings.Contains(bot.photoCaption, protocol) {
+			t.Fatalf("redownload did not return this device's original profile for %s", protocol)
+		}
+	}
+}
 
 func TestStoreApprovalAndOwnershipIsolation(t *testing.T) {
 	databaseURL := os.Getenv("TEST_POSTGRES_URL")

@@ -246,6 +246,40 @@ The production API also needs a base64-encoded 32-byte
 but prevents recovery of stored client configs; rotate affected peers instead
 of attempting to reconstruct the key.
 
+## Native AmneziaWG ingress agent
+
+On a host with `awg-quick@awg-users.service` already active, register a
+separate AmneziaWG relay. The `my-utils-api wireguard-register-amneziawg`
+operator command accepts CreateRelay JSON on stdin and returns the one-time
+agent token. Supply the listener's actual `amneziaParameters`. On `utils-vds`
+the endpoint is UDP `51821`, the managed pool is `10.90.0.128/25` and client
+DNS is `10.90.0.1`. Keep static peers in the protected
+`/etc/amnezia/amneziawg/awg-users.conf` with `SaveConfig` disabled. Every run
+combines the stripped base configuration with the current API-managed peer
+set and applies it with `awg syncconf` without cycling the interface.
+
+Install the files on that host and supply the new relay's one-time token in
+the root-owned mode-600 `/etc/my-utils/amnezia-ingress-agent.env`. The unit
+reads `WIREGUARD_API_BASE_URL`, `WIREGUARD_RELAY_ID`, `WIREGUARD_AGENT_TOKEN`
+and `WIREGUARD_PUBLIC_ENDPOINT` from that file.
+
+```bash
+sudo install -D -m 0755 ops/wireguard/amnezia-ingress-agent.py /usr/local/libexec/my-utils-amnezia-ingress-agent
+sudo install -m 0644 ops/wireguard/systemd/my-utils-amnezia-ingress-agent.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl start my-utils-amnezia-ingress-agent.service
+sudo systemctl show -p Result -p ExecMainStatus my-utils-amnezia-ingress-agent.service
+sudo systemctl enable --now my-utils-amnezia-ingress-agent.timer
+sudo awg show awg-users allowed-ips
+```
+
+Read back matching desired and applied revisions, a fresh agent heartbeat
+and the original static peer alongside any enabled managed peers. Check
+transport with a native AmneziaWG client during activation. The agent reports
+native handshakes and transfer totals, reads shared exit health, and checks
+the ingress rule `1090`, table `51889`, and the local resolver. The existing
+WireGuard agent still owns shared exit preference and routing updates.
+
 ## API outbound proxy routing
 
 `api-proxy-routing.sh` keeps the API container's configured HTTP proxy selector
