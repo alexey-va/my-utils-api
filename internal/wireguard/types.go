@@ -21,9 +21,10 @@ type UpdateExitPreferenceRequest struct {
 }
 
 type CreatePeerRequest struct {
-	Name     string `json:"name"`
-	Category string `json:"category"`
-	Enabled  *bool  `json:"enabled,omitempty"`
+	Name           string `json:"name"`
+	Category       string `json:"category"`
+	Enabled        *bool  `json:"enabled,omitempty"`
+	AutoNamePrefix string `json:"-"`
 }
 
 type UpdatePeerRequest struct {

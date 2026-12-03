@@ -2,8 +2,6 @@ package vpnbot
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"html"
@@ -76,7 +74,6 @@ type Service struct {
 	newUserPreviews         map[int64]int64
 	renameMu                sync.Mutex
 	pendingRenames          map[int64]pendingRename
-	newTunnelSuffix         func() (string, error)
 }
 
 type pendingRename struct {
@@ -106,7 +103,6 @@ func NewService(config Config, store Repository, wg WireGuard, bot Messenger) *S
 		adminCommandsConfigured: make(map[int64]bool, len(admins)),
 		newUserPreviews:         make(map[int64]int64, len(admins)),
 		pendingRenames:          make(map[int64]pendingRename),
-		newTunnelSuffix:         randomTunnelSuffix,
 	}
 }
 
@@ -508,13 +504,15 @@ func protocolLabel(protocol string) string {
 }
 
 func (s *Service) createTunnelOnRelay(ctx context.Context, user User, relay wireguard.Relay) error {
-	suffix, err := s.newTunnelSuffix()
-	if err != nil {
-		return fmt.Errorf("generate VPN tunnel name: %w", err)
+	prefix := strings.TrimSpace(user.Username)
+	if prefix == "" {
+		prefix = strings.TrimSpace(user.DisplayName)
 	}
-	name := tunnelName(suffix)
+	if prefix == "" {
+		prefix = "vpn"
+	}
 	disabled := false
-	credentials, err := s.wg.CreatePeer(ctx, relay.ID, wireguard.CreatePeerRequest{Name: name, Category: "VPN bot", Enabled: &disabled})
+	credentials, err := s.wg.CreatePeer(ctx, relay.ID, wireguard.CreatePeerRequest{AutoNamePrefix: prefix, Category: "VPN bot", Enabled: &disabled})
 	if err != nil {
 		return err
 	}
@@ -1319,23 +1317,6 @@ func parseStatusCode(value string) (Status, bool) {
 	default:
 		return "", false
 	}
-}
-
-func randomTunnelSuffix() (string, error) {
-	var value [8]byte
-	if _, err := rand.Read(value[:]); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(value[:]), nil
-}
-
-func tunnelName(suffix string) string {
-	const prefix = "vpn_"
-	const maxTunnelNameLength = 15
-	if len(suffix) > maxTunnelNameLength-len(prefix) {
-		suffix = suffix[:maxTunnelNameLength-len(prefix)]
-	}
-	return prefix + suffix
 }
 
 func formatBytes(value int64) string {

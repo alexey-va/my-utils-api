@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -220,21 +219,21 @@ func (f *fakeRepository) CompleteEvent(_ context.Context, eventID, action string
 }
 
 type fakeWireGuard struct {
-	relays        []wireguard.Relay
-	created       int
-	createdRelays []string
-	createdNames  []string
-	createdStates []bool
-	renamed       []string
-	renameUsers   []int64
-	credentials   int
-	reissued      int
-	deleted       int
-	deleteErr     error
-	enabledCalls  []bool
-	enabledPeers  [][]string
-	enabledRelays []string
-	peers         []wireguard.Peer
+	relays           []wireguard.Relay
+	created          int
+	createdRelays    []string
+	autoNamePrefixes []string
+	createdStates    []bool
+	renamed          []string
+	renameUsers      []int64
+	credentials      int
+	reissued         int
+	deleted          int
+	deleteErr        error
+	enabledCalls     []bool
+	enabledPeers     [][]string
+	enabledRelays    []string
+	peers            []wireguard.Peer
 }
 
 func (f *fakeWireGuard) ListRelays(context.Context) ([]wireguard.Relay, error) {
@@ -251,13 +250,13 @@ func (f *fakeWireGuard) ListPeers(context.Context, string, string) ([]wireguard.
 func (f *fakeWireGuard) CreatePeer(_ context.Context, relayID string, request wireguard.CreatePeerRequest) (wireguard.PeerCredentials, error) {
 	f.created++
 	f.createdRelays = append(f.createdRelays, relayID)
-	f.createdNames = append(f.createdNames, request.Name)
+	f.autoNamePrefixes = append(f.autoNamePrefixes, request.AutoNamePrefix)
 	enabled := true
 	if request.Enabled != nil {
 		enabled = *request.Enabled
 	}
 	f.createdStates = append(f.createdStates, enabled)
-	peer := wireguard.Peer{ID: fmt.Sprintf("00000000-0000-0000-0000-%012d", 100+f.created), Name: request.Name, AssignedIP: fmt.Sprintf("10.89.0.%d", 1+f.created), Enabled: enabled, CreatedAt: time.Now()}
+	peer := wireguard.Peer{ID: fmt.Sprintf("00000000-0000-0000-0000-%012d", 100+f.created), Name: request.AutoNamePrefix, AssignedIP: fmt.Sprintf("10.89.0.%d", 1+f.created), Enabled: enabled, CreatedAt: time.Now()}
 	f.peers = append(f.peers, peer)
 	return wireguard.PeerCredentials{Peer: peer, ClientConfig: "[Interface]\nPrivateKey = secret", FileName: "phone.conf"}, nil
 }
@@ -463,7 +462,6 @@ func TestAdminCanRunTheCompleteNewUserFlowInOneChat(t *testing.T) {
 	wg := &fakeWireGuard{}
 	bot := &fakeMessenger{}
 	service := NewService(Config{RelayID: "relay", AdminUserIDs: []int64{7, 8}}, repo, wg, bot)
-	service.newTunnelSuffix = func() (string, error) { return "abcdef0123456789", nil }
 	testUserID, err := previewUserID(7)
 	if err != nil {
 		t.Fatal(err)
@@ -719,11 +717,13 @@ func TestUserTunnelCreateAndDeleteNotifyEveryOtherAdmin(t *testing.T) {
 	wg := &fakeWireGuard{}
 	bot := &fakeMessenger{}
 	service := NewService(Config{RelayID: "relay", AdminUserIDs: []int64{7, 8}}, repo, wg, bot)
-	service.newTunnelSuffix = func() (string, error) { return "test", nil }
 
 	message := telegram.InboundMessage{ChatID: 42, UserID: 42, ChatType: "private", FirstName: "Bob", Username: "bob", Text: "vpn:create"}
 	if err := service.Dispatch(context.Background(), message); err != nil {
 		t.Fatal(err)
+	}
+	if len(wg.autoNamePrefixes) != 1 || wg.autoNamePrefixes[0] != "bob" {
+		t.Fatalf("auto-name prefixes = %#v, want Telegram username", wg.autoNamePrefixes)
 	}
 	peerID := wg.peers[0].ID
 	message.MessageID = 10
@@ -817,7 +817,7 @@ func TestCreateSurfacesCleanupFailureAfterOwnershipRejection(t *testing.T) {
 	}
 }
 
-func TestTunnelNamesStayUniqueAfterDeletingANonLastTunnel(t *testing.T) {
+func TestTunnelNameUsesDisplayNameWhenUsernameIsMissing(t *testing.T) {
 	t.Parallel()
 	repo := &fakeRepository{
 		users:  map[int64]User{42: {Identity: Identity{TelegramUserID: 42, ChatID: 42, DisplayName: "Bob"}, Status: StatusApproved, PeerLimit: 2}},
@@ -825,30 +825,12 @@ func TestTunnelNamesStayUniqueAfterDeletingANonLastTunnel(t *testing.T) {
 	}
 	wg := &fakeWireGuard{}
 	service := NewService(Config{RelayID: "relay"}, repo, wg, &fakeMessenger{})
-	suffixes := []string{"first", "second", "third"}
-	service.newTunnelSuffix = func() (string, error) {
-		value := suffixes[0]
-		suffixes = suffixes[1:]
-		return value, nil
-	}
 	message := telegram.InboundMessage{ChatID: 42, UserID: 42, ChatType: "private", FirstName: "Bob", Text: "vpn:create"}
-	for range 2 {
-		if err := service.Dispatch(context.Background(), message); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// Model the database state after the first of two tunnels was deleted.
-	repo.owners[42] = append([]PeerOwnership(nil), repo.owners[42][1:]...)
 	if err := service.Dispatch(context.Background(), message); err != nil {
 		t.Fatal(err)
 	}
-	if len(wg.createdNames) != 3 || wg.createdNames[1] == wg.createdNames[2] {
-		t.Fatalf("created tunnel names = %#v", wg.createdNames)
-	}
-	for _, name := range wg.createdNames {
-		if !regexp.MustCompile(`^[a-z0-9_]{1,15}$`).MatchString(name) {
-			t.Fatalf("Android-incompatible tunnel name = %q", name)
-		}
+	if len(wg.autoNamePrefixes) != 1 || wg.autoNamePrefixes[0] != "Bob" {
+		t.Fatalf("auto-name prefixes = %#v, want display name", wg.autoNamePrefixes)
 	}
 }
 

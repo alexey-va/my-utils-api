@@ -66,16 +66,17 @@ func TestBotCreatesAndRedownloadsBothProtocolProfiles(t *testing.T) {
 	service := NewService(Config{RelayID: relays[0].ID}, store, wg, bot)
 	press := func(action string) {
 		t.Helper()
-		if err := service.Dispatch(ctx, telegram.InboundMessage{ChatID: userID, UserID: userID, ChatType: "private", Text: action, Callback: true}); err != nil {
+		if err := service.Dispatch(ctx, telegram.InboundMessage{ChatID: userID, UserID: userID, ChatType: "private", Username: "bob_vpn", Text: action, Callback: true}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	var files []string
-	for _, relay := range relays {
+	for i, relay := range relays {
 		protocol := protocolLabel(relay.Protocol)
 		press("vpn:create")
 		press(buttonCallback(t, bot.buttons[len(bot.buttons)-1], protocol))
-		if !strings.HasSuffix(bot.fileName, ".conf") || !strings.Contains(bot.fileContent, "Endpoint = "+relay.PublicEndpoint+"\n") || !strings.Contains(bot.fileCaption, protocol) || !strings.Contains(bot.photoCaption, protocol) {
+		expectedName := []string{"bob_vpn_1_wg.conf", "bob_vpn_1_awg.conf"}[i]
+		if bot.fileName != expectedName || !strings.Contains(bot.fileContent, "Endpoint = "+relay.PublicEndpoint+"\n") || !strings.Contains(bot.fileCaption, protocol) || !strings.Contains(bot.photoCaption, protocol) {
 			t.Fatalf("profile for %s did not deliver this relay's .conf and QR", protocol)
 		}
 		if hasAWG := strings.Contains(bot.fileContent, "\nJc = 4\n"); hasAWG != (relay.Protocol == wireguard.ProtocolAmneziaWG) {
@@ -108,6 +109,18 @@ func TestBotCreatesAndRedownloadsBothProtocolProfiles(t *testing.T) {
 		if bot.documents != 3+i || bot.photos != 3+i || bot.fileContent != files[i] || !strings.Contains(bot.fileCaption, protocol) || !strings.Contains(bot.photoCaption, protocol) {
 			t.Fatalf("redownload did not return this device's original profile for %s", protocol)
 		}
+	}
+	if _, err := store.SetPeerLimit(ctx, userID, 7, 3); err != nil {
+		t.Fatal(err)
+	}
+	press(createRelayCallback(relays[0]))
+	if bot.fileName != "bob_vpn_2_wg.conf" {
+		t.Fatalf("second WireGuard profile file = %q", bot.fileName)
+	}
+	press("vpn:delete:" + owners[0].PeerID)
+	press(createRelayCallback(relays[0]))
+	if bot.fileName != "bob_vpn_3_wg.conf" {
+		t.Fatalf("WireGuard profile file after removing the first = %q", bot.fileName)
 	}
 }
 

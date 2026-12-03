@@ -384,6 +384,36 @@ func TestCreatePeerCanStageDisabledPeerWithoutPublishingRevision(t *testing.T) {
 	}
 }
 
+func TestCreatePeerAdvancesAutomaticNameAfterDeletion(t *testing.T) {
+	_, service, relay, _ := tracedWireGuardFixture(t, nil)
+	ctx := context.Background()
+	manual, err := service.CreatePeer(ctx, relay.ID, CreatePeerRequest{Name: "Alice 1 WG"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manual.Peer.Name != "Alice 1 WG" || manual.FileName != "alice_1_wg.conf" {
+		t.Fatalf("manual name = %q, filename = %q", manual.Peer.Name, manual.FileName)
+	}
+
+	create := func(want string) Peer {
+		t.Helper()
+		created, err := service.CreatePeer(ctx, relay.ID, CreatePeerRequest{AutoNamePrefix: "Alice"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if created.Peer.Name != want || created.FileName != want+".conf" {
+			t.Fatalf("automatic name = %q, filename = %q, want %q", created.Peer.Name, created.FileName, want)
+		}
+		return created.Peer
+	}
+	second := create("alice_2_wg")
+	create("alice_3_wg")
+	if err := service.DeletePeer(ctx, relay.ID, second.ID); err != nil {
+		t.Fatal(err)
+	}
+	create("alice_4_wg")
+}
+
 func TestBlockedVPNBotPeerCannotBeReenabledThroughWireGuardService(t *testing.T) {
 	pool, service, relay, _ := tracedWireGuardFixture(t, nil)
 	created, err := service.CreatePeer(context.Background(), relay.ID, CreatePeerRequest{Name: "Blocked owner"})

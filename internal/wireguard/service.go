@@ -493,15 +493,20 @@ func (s *Service) CreatePeer(ctx context.Context, relayID string, body CreatePee
 	if s.cipher == nil || !s.cipher.Configured() {
 		return PeerCredentials{}, unavailable("WireGuard credential encryption is not configured")
 	}
-	name, err := requiredText(body.Name, "Peer name", 120)
-	if err != nil {
-		return PeerCredentials{}, err
+	autoName := body.AutoNamePrefix != ""
+	name := body.Name
+	if !autoName {
+		var err error
+		name, err = requiredText(name, "Peer name", 120)
+		if err != nil {
+			return PeerCredentials{}, err
+		}
 	}
 	category := strings.TrimSpace(body.Category)
 	if category == "" {
 		category = defaultPeerCategory
 	}
-	category, err = requiredText(category, "Peer category", 80)
+	category, err := requiredText(category, "Peer category", 80)
 	if err != nil {
 		return PeerCredentials{}, err
 	}
@@ -520,31 +525,46 @@ func (s *Service) CreatePeer(ctx context.Context, relayID string, body CreatePee
 	if relay.ServerPublicKey == nil {
 		return PeerCredentials{}, conflict("Relay has not reported its server public key")
 	}
-	var duplicate bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM wireguard_peers WHERE relay_id=$1::uuid AND lower(name)=lower($2))`, relayID, name).Scan(&duplicate); err != nil {
-		return PeerCredentials{}, err
-	}
-	if duplicate {
-		return PeerCredentials{}, conflict("Peer name already exists")
+	if !autoName {
+		var duplicate bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM wireguard_peers WHERE relay_id=$1::uuid AND lower(name)=lower($2))`, relayID, name).Scan(&duplicate); err != nil {
+			return PeerCredentials{}, err
+		}
+		if duplicate {
+			return PeerCredentials{}, conflict("Peer name already exists")
+		}
 	}
 	cidr, err := ParseCIDR(relay.ClientCIDR)
 	if err != nil {
 		return PeerCredentials{}, err
 	}
-	rows, err := tx.Query(ctx, `SELECT assigned_ip FROM wireguard_peers WHERE relay_id=$1::uuid`, relayID)
+	rows, err := tx.Query(ctx, `SELECT assigned_ip,name FROM wireguard_peers WHERE relay_id=$1::uuid`, relayID)
 	if err != nil {
 		return PeerCredentials{}, err
 	}
 	used := map[string]bool{}
+	var peerNames []string
 	for rows.Next() {
-		var ip string
-		if err := rows.Scan(&ip); err != nil {
+		var ip, peerName string
+		if err := rows.Scan(&ip, &peerName); err != nil {
 			rows.Close()
 			return PeerCredentials{}, err
 		}
 		used[ip] = true
+		if autoName {
+			peerNames = append(peerNames, peerName)
+		}
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return PeerCredentials{}, err
+	}
+	if autoName {
+		name = nextAutoPeerName(body.AutoNamePrefix, relay.Protocol, peerNames)
+		if name == "" {
+			return PeerCredentials{}, conflict("Tunnel name sequence is exhausted")
+		}
+	}
 	assigned := ""
 	for offset := 2; offset <= cidr.LastUsableHostOffset(); offset++ {
 		ip, _ := cidr.HostAddress(offset)
@@ -1551,9 +1571,57 @@ var (
 	slugPattern          = regexp.MustCompile(`[^a-z0-9]+`)
 )
 
+const maxTunnelNameLength = 15
+
+func asciiSlug(name string) string {
+	return strings.Trim(slugPattern.ReplaceAllString(strings.ToLower(name), "_"), "_")
+}
+
+func nextAutoPeerName(prefix, protocol string, peerNames []string) string {
+	prefix = asciiSlug(prefix)
+	if prefix == "" {
+		prefix = "vpn"
+	}
+	suffix := "_wg"
+	if protocol == ProtocolAmneziaWG {
+		suffix = "_awg"
+	}
+	nameForOrdinal := func(ordinal uint64) string {
+		ending := "_" + strconv.FormatUint(ordinal, 10) + suffix
+		room := maxTunnelNameLength - len(ending)
+		if room < 1 {
+			return ""
+		}
+		return strings.TrimRight(prefix[:min(len(prefix), room)], "_") + ending
+	}
+	var highest uint64
+	usedOrdinals := make(map[uint64]bool)
+	for _, peerName := range peerNames {
+		name := asciiSlug(peerName)
+		stem, matchesProtocol := strings.CutSuffix(name, suffix)
+		separator := strings.LastIndexByte(stem, '_')
+		if !matchesProtocol || separator < 0 || len(name) > maxTunnelNameLength {
+			continue
+		}
+		ordinal, err := strconv.ParseUint(stem[separator+1:], 10, 64)
+		if err == nil && ordinal > 0 && nameForOrdinal(ordinal) == name {
+			usedOrdinals[ordinal] = true
+			highest = max(highest, ordinal)
+		}
+	}
+	if name := nameForOrdinal(highest + 1); name != "" {
+		return name
+	}
+	// A manual name may already contain the largest ordinal that fits.
+	for ordinal := uint64(1); ; ordinal++ {
+		if !usedOrdinals[ordinal] {
+			return nameForOrdinal(ordinal)
+		}
+	}
+}
+
 func fileSlug(name, id string) string {
-	const maxTunnelNameLength = 15
-	value := strings.Trim(slugPattern.ReplaceAllString(strings.ToLower(name), "_"), "_")
+	value := asciiSlug(name)
 	if value == "" {
 		return "wg_" + id[:min(8, len(id))]
 	}

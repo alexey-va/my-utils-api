@@ -150,8 +150,8 @@ OpenRouter, the workout agent, or free-text tool selection.
   notified and must approve or reject it explicitly.
 - Approved users can choose WireGuard or AmneziaWG when both relays are available,
   manage only their own tunnels, download a `.conf` or QR code, and view 30-day traffic totals.
-  Generated tunnel and `.conf` names use short lowercase `snake_case` compatible
-  with WireGuard for Android.
+  The bot uses names such as `username_1_wg` and `username_1_awg` for newly
+  issued tunnels and `.conf` files, within the Android tunnel name length limit.
 - Configured admins are notified after another user creates or deletes a tunnel.
 - The default limit is one tunnel. An admin can set 1, 2, 3 or 5 from the bot;
   the database contract permits up to 10.

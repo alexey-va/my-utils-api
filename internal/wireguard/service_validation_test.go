@@ -53,6 +53,33 @@ func TestFileSlugIsSafeForWireGuardAndroidTunnelNames(t *testing.T) {
 	}
 }
 
+func TestNextAutoPeerNamePreservesProtocolAndAdvancesOrdinal(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name, prefix, protocol, want string
+		existing                     []string
+	}{
+		{"normalization", " @Alex--Phone_ ", ProtocolWireGuard, "alex_phone_1_wg", nil},
+		{"blank prefix", "", ProtocolWireGuard, "vpn_1_wg", nil},
+		{"unusable prefix", "Алексей", ProtocolAmneziaWG, "vpn_1_awg", nil},
+		{"per protocol", "Alice", ProtocolAmneziaWG, "alice_1_awg", []string{"alice_9_wg", "alice_a_5_awg"}},
+		{"number after gap", "Alice", ProtocolWireGuard, "alice_4_wg", []string{"alice_1_wg", "ALICE_3_WG"}},
+		{"existing file stem", "Alice", ProtocolWireGuard, "alice_2_wg", []string{"Alice 1 WG"}},
+		{"long prefix", "abcde_fghijklm", ProtocolAmneziaWG, "abcde_fgh_1_awg", nil},
+		{"wider ordinal", "abcde_fghijklm", ProtocolAmneziaWG, "abcde_fg_10_awg", []string{"abcde_fgh_9_awg"}},
+		{"next wider ordinal", "abcde_fghijklm", ProtocolAmneziaWG, "abcde_fg_11_awg", []string{"abcde_fgh_9_awg", "abcde_fg_10_awg"}},
+		{"largest manual ordinal", "Alice", ProtocolAmneziaWG, "alice_2_awg", []string{"alice_1_awg", "a_999999999_awg"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got := nextAutoPeerName(test.prefix, test.protocol, test.existing)
+			if got != test.want || fileSlug(got, "abcd0000") != got {
+				t.Fatalf("generated tunnel name = %q, want %q as its file stem", got, test.want)
+			}
+		})
+	}
+}
+
 func TestMetricRangeContracts(t *testing.T) {
 	t.Parallel()
 	to := time.Date(2026, time.August, 31, 12, 34, 56, 0, time.UTC)
