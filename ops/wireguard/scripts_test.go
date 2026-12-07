@@ -744,6 +744,7 @@ func TestAWGFailoverRunnerUsesEndToEndProbesAndAtomicPolicyRoute(t *testing.T) {
 	runner := readFile(t, "veesp-exit/awg-failover.sh")
 	for _, want := range []string{
 		"latest-handshakes",
+		"curl --ipv4 --fail",
 		`--interface "$interface"`,
 		`ping -n -I "$interface" -c 2 -W 2 "$AWG_LATENCY_TARGET"`,
 		"expected_egress",

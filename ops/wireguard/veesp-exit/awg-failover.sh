@@ -71,7 +71,7 @@ probe_exit() {
       age=$((now - handshake))
       if ((age < 0 || age > AWG_HANDSHAKE_MAX_AGE)); then
         reason=handshake_stale
-      elif ! curl --fail --silent --show-error \
+      elif ! curl --ipv4 --fail --silent --show-error \
         --connect-timeout 2 --max-time 5 --interface "$interface" \
         --output "$body" "$AWG_PROBE_URL"; then
         reason=egress_probe_failed
