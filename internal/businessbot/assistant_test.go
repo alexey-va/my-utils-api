@@ -184,3 +184,41 @@ func TestAssistantDraftValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveActDraftUsesSavedMonthlyPDF(t *testing.T) {
+	args := draftArgs{Kind: "act", CounterpartyID: "alpha", TemplateID: "rent", Period: "2026-11"}
+	for _, test := range []struct {
+		name   string
+		change func(*business.Invoice)
+		want   bool
+	}{
+		{"covered month", nil, true},
+		{"another month", func(i *business.Invoice) { i.Documents[0].ActPeriod = "2026-10" }, false},
+		{"outside service dates", func(i *business.Invoice) { i.PeriodEnd = "2026-11-29" }, false},
+		{"archived invoice", func(i *business.Invoice) { i.IsCurrent = false }, false},
+		{"unconfirmed invoice", func(i *business.Invoice) { i.ProviderState = "pending" }, false},
+		{"another contract", func(i *business.Invoice) { i.TemplateID = "other" }, false},
+		{"no saved PDF", func(i *business.Invoice) {
+			i.Documents[0].MIMEType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+		}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			workspace := assistantFixture()
+			invoice := &workspace.Invoices[0].Invoice
+			invoice.Provider, invoice.ProviderState = "local", "imported"
+			invoice.PeriodStart, invoice.PeriodEnd = "2026-09-01", "2026-11-30"
+			invoice.Documents = []business.Document{{ID: "monthly-act", Kind: "act", MIMEType: "application/pdf", ActPeriod: "2026-11"}}
+			if test.change != nil {
+				test.change(invoice)
+			}
+			draft, problem := resolveDraft(workspace, args, "2026-12-01")
+			if test.want {
+				if draft == nil || draft.Kind != "act" || draft.Period != args.Period || draft.InvoiceRequest != nil || problem != "" {
+					t.Fatalf("draft = %+v, problem = %q", draft, problem)
+				}
+			} else if draft != nil || problem == "" {
+				t.Fatalf("expected a rejected draft, got %+v and %q", draft, problem)
+			}
+		})
+	}
+}

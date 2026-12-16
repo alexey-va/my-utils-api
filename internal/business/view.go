@@ -263,19 +263,19 @@ func (v *Workspace) setPreviousPeriodDocuments(invoices []Invoice, now time.Time
 	lastDay := previous.AddDate(0, 1, -1).Format(time.DateOnly)
 	byParty := map[string]PeriodDocuments{}
 	for _, invoice := range invoices {
-		sameMonth := invoice.Period == v.PreviousPeriod
-		coversMonth := invoice.PeriodStart < firstDay && invoice.PeriodEnd >= lastDay
-		if !invoice.IsCurrent || (!sameMonth && !coversMonth) || !confirmedInvoice(invoice) {
+		if !invoice.IsCurrent || !confirmedInvoice(invoice) {
 			continue
 		}
+		sameMonth := invoice.Period == v.PreviousPeriod
+		coversMonth := invoice.PeriodStart <= firstDay && invoice.PeriodEnd >= lastDay
 		documents := byParty[invoice.CounterpartyID]
 		for _, document := range invoice.Documents {
 			switch document.Kind {
 			case "invoice":
-				documents.Invoice = true
+				documents.Invoice = documents.Invoice || sameMonth || (coversMonth && invoice.PeriodStart < firstDay)
 			case "act":
-				// Coverage of the invoice does not establish a monthly service act.
-				documents.Act = documents.Act || sameMonth
+				documents.Act = documents.Act || (document.ActPeriod == "" && sameMonth) ||
+					(document.ActPeriod == v.PreviousPeriod && coversMonth)
 			}
 		}
 		byParty[invoice.CounterpartyID] = documents

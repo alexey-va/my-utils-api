@@ -43,6 +43,14 @@ func TestBusinessPreviousPeriodDocumentsRequireCurrentConfirmedRecords(t *testin
 	wrongPeriod.Period = "2027-01"
 	cumulative := issued
 	cumulative.Period, cumulative.PeriodStart = "2026-09", "2026-09-01"
+	cumulativeMonthlyAct := cumulative
+	cumulativeMonthlyAct.Documents = []Document{{Kind: "invoice"}, {Kind: "act", ActPeriod: "2026-12"}}
+	archivedMonthlyAct := cumulativeMonthlyAct
+	archivedMonthlyAct.IsCurrent = false
+	otherActMonth := cumulative
+	otherActMonth.Documents = []Document{{Kind: "invoice"}, {Kind: "act", ActPeriod: "2026-11"}}
+	incompleteMonth := cumulativeMonthlyAct
+	incompleteMonth.Period, incompleteMonth.PeriodEnd = "2026-12", "2026-12-30"
 	bankConfirmed := invoiceOnly
 	bankConfirmed.Provider, bankConfirmed.ProviderState, bankConfirmed.BankDocumentID = "tochka", "created", "bank-document"
 	bankUnknown := bankConfirmed
@@ -62,7 +70,11 @@ func TestBusinessPreviousPeriodDocumentsRequireCurrentConfirmedRecords(t *testin
 		{"imported pair", []Invoice{issued}, PeriodDocuments{Invoice: true, Act: true}},
 		{"current invoice without act", []Invoice{invoiceOnly, archived, wrongPeriod}, PeriodDocuments{Invoice: true}},
 		{"act without invoice", []Invoice{actOnly}, PeriodDocuments{Act: true}},
-		{"cumulative invoice covers month", []Invoice{cumulative}, PeriodDocuments{Invoice: true}},
+		{"legacy cumulative act has no separate month", []Invoice{cumulative}, PeriodDocuments{Invoice: true}},
+		{"cumulative invoice with monthly act", []Invoice{cumulativeMonthlyAct}, PeriodDocuments{Invoice: true, Act: true}},
+		{"archived monthly act", []Invoice{cumulative, archivedMonthlyAct}, PeriodDocuments{Invoice: true}},
+		{"act for another month", []Invoice{otherActMonth}, PeriodDocuments{Invoice: true}},
+		{"act month outside service dates", []Invoice{incompleteMonth}, PeriodDocuments{Invoice: true}},
 		{"confirmed bank invoice", []Invoice{bankConfirmed}, PeriodDocuments{Invoice: true}},
 		{"unconfirmed bank invoice", []Invoice{bankUnknown, bankPending, bankRejected, bankWithoutReceipt}, PeriodDocuments{}},
 		{"no records", nil, PeriodDocuments{}},

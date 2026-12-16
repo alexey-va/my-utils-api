@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -59,6 +60,192 @@ func requireStatus(t *testing.T, err error, status int) {
 	var domain *workout.Error
 	if !errors.As(err, &domain) || domain.Status != status {
 		t.Fatalf("error = %v, want status %d", err, status)
+	}
+}
+
+func TestBusinessImportMonthlyActOnCumulativeInvoice(t *testing.T) {
+	const monthlyPDF = "%PDF-1.4\nsynthetic monthly act\n%%EOF"
+	s, owner := testService(t, nil)
+	ctx := context.Background()
+	s.now = func() time.Time { return time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC) }
+	var reference Document
+	if err := json.Unmarshal([]byte(`{"id":"monthly-act","kind":"act","actPeriod":"2026-11"}`), &reference); err != nil {
+		t.Fatal(err)
+	}
+	monthlyActImport := func() ImportRequest {
+		request := importFixture()
+		request.Invoices[0].PeriodEnd = "2026-11-30"
+		request.Documents = append(request.Documents, ImportDocument{
+			ID: "monthly-act", Filename: "act.pdf", MIMEType: "application/pdf",
+			DataBase64: base64.StdEncoding.EncodeToString([]byte(monthlyPDF)),
+		})
+		request.Invoices[0].Documents = append(request.Invoices[0].Documents, reference)
+		return request
+	}
+	request := monthlyActImport()
+	initial, err := s.Import(ctx, owner, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, retry := range []ImportRequest{monthlyActImport(), {Invoices: request.Invoices}} {
+		if result, err := s.Import(ctx, owner, retry); err != nil || result != initial {
+			t.Fatalf("repeat import = %+v, %v, want %+v", result, err, initial)
+		}
+	}
+	for _, test := range []struct {
+		name, kind, month string
+	}{
+		{"invalid month format", "act", "2026-1"},
+		{"month outside service dates", "act", "2026-12"},
+		{"month on invoice file", "invoice", "2026-11"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			invoice := request.Invoices[0]
+			invoice.ID = "invalid"
+			invoice.Documents = []Document{{ID: reference.ID, Kind: test.kind, ActPeriod: test.month}}
+			_, err := s.Import(ctx, owner, ImportRequest{Invoices: []Invoice{invoice}})
+			requireStatus(t, err, http.StatusBadRequest)
+		})
+	}
+	altered := monthlyActImport()
+	altered.Invoices[0].Documents[1].ActPeriod = "2026-10"
+	_, err = s.Import(ctx, owner, altered)
+	requireStatus(t, err, http.StatusConflict)
+
+	view, err := s.Workspace(ctx, owner, "all", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.PreviousPeriod != "2026-11" || len(view.Counterparties) != 1 || view.Counterparties[0].PreviousPeriodDocuments != (PeriodDocuments{Invoice: true, Act: true}) {
+		t.Fatalf("previous period %q counterparties = %+v, want November invoice and act", view.PreviousPeriod, view.Counterparties)
+	}
+	current := view.Invoices[0]
+	if !current.IsCurrent || current.Period != "2026-09" || len(current.Documents) != 2 || current.Documents[1].ActPeriod != "2026-11" {
+		t.Fatalf("current invoice period and attachments = %q %+v", current.Period, current.Documents)
+	}
+	monthlyAct, err := s.ServiceActPDF(ctx, owner, current.CounterpartyID, current.TemplateID, "2026-11")
+	if err != nil || monthlyAct.Document != current.Documents[1] || string(monthlyAct.Data) != monthlyPDF {
+		t.Fatalf("monthly act download = %+v, %v", monthlyAct.Document, err)
+	}
+	_, err = s.ServiceActPDF(ctx, owner, current.CounterpartyID, current.TemplateID, "2026-10")
+	requireStatus(t, err, http.StatusNotFound)
+	act, err := s.ServiceActPDF(ctx, owner, current.CounterpartyID, current.TemplateID, current.Period)
+	if err != nil || !act.GeneratedServiceAct || act.ID == reference.ID {
+		t.Fatalf("act for original invoice period = %+v, %v", act.Document, err)
+	}
+}
+
+func TestBusinessImportUpdatesOnlyMonthlyActAttachments(t *testing.T) {
+	s, owner := testService(t, nil)
+	ctx := context.Background()
+	s.now = func() time.Time { return time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC) }
+	legacy := ImportDocument{
+		ID: "legacy-act", Filename: "legacy-act.docx", MIMEType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+		DataBase64: base64.StdEncoding.EncodeToString([]byte("PK\x03\x04synthetic legacy act")),
+	}
+	monthly := ImportDocument{
+		ID: "november-act", Filename: "november-act.pdf", MIMEType: "application/pdf",
+		DataBase64: base64.StdEncoding.EncodeToString([]byte("%PDF-1.4\nsynthetic November act\n%%EOF")),
+	}
+	archivedAct := ImportDocument{
+		ID: "archive-act", Filename: "archive-act.pdf", MIMEType: "application/pdf",
+		DataBase64: base64.StdEncoding.EncodeToString([]byte("%PDF-1.4\nsynthetic archive act\n%%EOF")),
+	}
+	request := importFixture()
+	request.Invoices[0].PeriodEnd = "2026-11-30"
+	request.Invoices[0].Documents = append(request.Invoices[0].Documents, Document{ID: legacy.ID, Kind: "act"})
+	request.Invoices[1].Documents = append(request.Invoices[1].Documents, Document{ID: archivedAct.ID, Kind: "act"})
+	request.Payments[0].AmountMinor = 10000
+	request.Documents = append(request.Documents, legacy, archivedAct)
+	if _, err := s.Import(ctx, owner, request); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Allocate(ctx, owner, AllocateRequest{InvoiceID: "current", PaymentID: "payment-1", AmountMinor: 10000}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateInvoiceNotification(ctx, owner, "current", &InvoiceNotification{Channel: "email", Recipient: "recipient@example.invalid"}); err != nil {
+		t.Fatal(err)
+	}
+	generated, err := s.ServiceActPDF(ctx, owner, "payer-one", "rent", "2026-09")
+	if err != nil || !generated.GeneratedServiceAct {
+		t.Fatalf("original generated act = %+v, %v", generated.Document, err)
+	}
+
+	invoice := request.Invoices[0]
+	invoice.Documents[1].ActPeriod = "2026-09"
+	invoice.Documents = append(invoice.Documents, Document{ID: monthly.ID, Kind: "act", ActPeriod: "2026-11"})
+	amendment := ImportRequest{Invoices: []Invoice{invoice}, Documents: []ImportDocument{monthly}}
+	for range 2 {
+		result, err := s.Import(ctx, owner, amendment)
+		if err != nil || result.InvoiceCount != 2 || result.DocumentCount != 5 {
+			t.Fatalf("monthly act import = %+v, %v", result, err)
+		}
+	}
+	changed := invoice
+	changed.Number = "different"
+	_, err = s.Import(ctx, owner, ImportRequest{Invoices: []Invoice{changed}})
+	requireStatus(t, err, http.StatusConflict)
+	changed = invoice
+	changed.Documents = append(changed.Documents, Document{ID: archivedAct.ID, Kind: "act", ActPeriod: "2026-10"})
+	_, err = s.Import(ctx, owner, ImportRequest{Invoices: []Invoice{changed}})
+	requireStatus(t, err, http.StatusConflict)
+	archived := request.Invoices[1]
+	archived.Documents[1].ActPeriod = "2026-09"
+	_, err = s.Import(ctx, owner, ImportRequest{Invoices: []Invoice{archived}})
+	requireStatus(t, err, http.StatusConflict)
+
+	view, err := s.Workspace(ctx, owner, "all", "")
+	if err != nil || len(view.Invoices) != 2 {
+		t.Fatalf("workspace invoices = %d, %v", len(view.Invoices), err)
+	}
+	current := view.Invoices[0]
+	if current.Status != "paid" || current.OutstandingMinor != 0 || current.Notification == nil || current.Notification.Recipient != "recipient@example.invalid" {
+		t.Fatal("import changed the paid invoice or its notification")
+	}
+	if current.Number != invoice.Number || len(current.Documents) != 4 || current.Documents[1].ActPeriod != "2026-09" || current.Documents[2] != generated.Document || current.Documents[3].ActPeriod != "2026-11" || len(view.Invoices[1].Documents) != 2 || view.Invoices[1].Documents[1].ActPeriod != "" {
+		t.Fatalf("saved current and archived documents = %+v and %+v", current.Documents, view.Invoices[1].Documents)
+	}
+}
+
+func TestBusinessImportRejectsSharedMonthlyActInEitherOrder(t *testing.T) {
+	s, owner := testService(t, nil)
+	ctx := context.Background()
+	request := importFixture()
+	request.Invoices[0].PeriodEnd = "2026-11-30"
+	if _, err := s.Import(ctx, owner, request); err != nil {
+		t.Fatal(err)
+	}
+	monthly := ImportDocument{
+		ID: "shared-act", Filename: "shared-act.pdf", MIMEType: "application/pdf",
+		DataBase64: base64.StdEncoding.EncodeToString([]byte("%PDF-1.4\nsynthetic shared act\n%%EOF")),
+	}
+	alias := monthly
+	alias.ID = "alias-act"
+	current := request.Invoices[0]
+	current.Documents = append(current.Documents, Document{ID: monthly.ID, Kind: "act", ActPeriod: "2026-11"})
+	party := fixtureParty()
+	party.ID, party.INN = "payer-two", "7701234570"
+	other := fixtureInvoice("other", "2026-11", true)
+	other.CounterpartyID = party.ID
+	other.Documents = []Document{{ID: alias.ID, Kind: "act", ActPeriod: "2026-11"}}
+	for _, test := range []struct {
+		name     string
+		invoices []Invoice
+	}{
+		{"updated invoice first", []Invoice{current, other}},
+		{"new invoice first", []Invoice{other, current}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			for i := range test.invoices {
+				test.invoices[i].Documents = slices.Clone(test.invoices[i].Documents)
+			}
+			_, err := s.Import(ctx, owner, ImportRequest{
+				Invoices: test.invoices, Counterparties: []Counterparty{party}, Documents: []ImportDocument{monthly, alias},
+			})
+			requireStatus(t, err, http.StatusConflict)
+			_, err = s.File(ctx, owner, monthly.ID)
+			requireStatus(t, err, http.StatusNotFound)
+		})
 	}
 }
 

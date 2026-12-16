@@ -272,6 +272,20 @@ func validateState(s state) error {
 		}
 		paid[a.PaymentID] += a.AmountMinor
 	}
+	return validateMonthlyActAttachments(s.Invoices)
+}
+
+func validateMonthlyActAttachments(invoices []Invoice) error {
+	monthlyByFile := map[string]bool{}
+	for _, invoice := range invoices {
+		for _, document := range invoice.Documents {
+			monthly := document.ActPeriod != ""
+			if previousMonthly, attached := monthlyByFile[document.ID]; attached && (monthly || previousMonthly) {
+				return conflict("Файл месячного акта уже прикреплён к счёту")
+			}
+			monthlyByFile[document.ID] = monthly
+		}
+	}
 	return nil
 }
 

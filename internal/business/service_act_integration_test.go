@@ -110,3 +110,28 @@ func TestBusinessServiceActPersistsOnceAndPreservesImports(t *testing.T) {
 		})
 	}
 }
+
+func TestBusinessServiceActRejectsIdenticalMonthlyPDFOnAnotherInvoice(t *testing.T) {
+	s, owner := testService(t, nil)
+	ctx := context.Background()
+	request := importFixture()
+	invoice := request.Invoices[0]
+	data, err := renderBillingPDF(request.Seller, request.Counterparties[0], invoice, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Documents = append(request.Documents, ImportDocument{
+		ID: "monthly-act", Filename: "act.pdf", MIMEType: "application/pdf",
+		DataBase64: base64.StdEncoding.EncodeToString(data),
+	})
+	request.Invoices[1].Documents = append(request.Invoices[1].Documents, Document{ID: "monthly-act", Kind: "act", ActPeriod: invoice.Period})
+	if _, err := s.Import(ctx, owner, request); err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.ServiceActPDF(ctx, owner, invoice.CounterpartyID, invoice.TemplateID, invoice.Period)
+	requireStatus(t, err, http.StatusConflict)
+	view, err := s.Workspace(ctx, owner, "all", "")
+	if err != nil || len(view.Invoices) != 2 || len(view.Invoices[0].Documents) != 1 || len(view.Invoices[1].Documents) != 2 {
+		t.Fatalf("failed act generation changed the invoices: %+v, %v", view.Invoices, err)
+	}
+}

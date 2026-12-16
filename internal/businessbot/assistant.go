@@ -359,7 +359,17 @@ func resolveDraft(workspace business.Workspace, args draftArgs, today string) (*
 		return draft, ""
 	}
 	invoiceIndex := slices.IndexFunc(workspace.Invoices, func(invoice business.InvoiceView) bool {
-		return invoice.IsCurrent && invoice.CounterpartyID == party.ID && invoice.TemplateID == template.ID && invoice.Period == args.Period
+		if !invoice.IsCurrent || invoice.CounterpartyID != party.ID || invoice.TemplateID != template.ID {
+			return false
+		}
+		if invoice.Period == args.Period {
+			return true
+		}
+		if args.Kind == "act" {
+			_, found := invoice.MonthlyActPDFReference(args.Period)
+			return found
+		}
+		return false
 	})
 	if args.Kind == "act" {
 		if invoiceIndex < 0 {

@@ -26,8 +26,11 @@ counts the group as one tenant and can show the combined or individual ledger.
 
 The previous-month document check uses the Moscow calendar and the service
 month, regardless of the current register filter. Current confirmed invoices
-contribute each typed attachment separately. An inactive counterparty is
-exempt. Re-importing billing data preserves the owner's activity choice.
+contribute each typed attachment separately. An act's optional `actPeriod`
+identifies one service month in `YYYY-MM` format. This month must fall entirely
+within the invoice's service dates. An act without `actPeriod` counts in the
+invoice's own `period`. An inactive counterparty is exempt. Re-importing
+billing data preserves the owner's activity choice.
 
 Payments are bank credits, deduplicated by account + provider transaction ID.
 Their stable ID is `tochka-` plus the full lowercase SHA-256 hex digest of
@@ -101,7 +104,7 @@ type Counterparty = { id: string; name: string; entityType: 'company'|'ip'|'pers
   inn: string; address: string; inactive: boolean; contacts: Contact[]; templates: InvoiceTemplate[] };
 type TenantGroup = { id: string; name: string; email: string; counterpartyIds: string[] };
 type Document = { id: string; kind: 'invoice'|'act'|'other'; filename: string;
-  mimeType: string; size: number; sha256: string };
+  mimeType: string; size: number; sha256: string; actPeriod?: string };
 type Invoice = { id: string; counterpartyId: string; templateId: string;
   number: string; issueDate: string; dueDate: string; period: string;
   periodStart: string; periodEnd: string; basis: string; items: LineItem[];
@@ -217,6 +220,13 @@ archived rows while keeping them visibly distinct.
   do not erase existing payments, allocations or bank token. Recompute document
   hashes/size and all money totals; validate every reference. This endpoint is
   for initial private archive import, not a public uploader.
+  Specify `actPeriod` on a `kind: 'act'` reference in `invoices[].documents`
+  for a monthly act attached to a cumulative invoice. To update a current
+  confirmed invoice, submit its existing fields and document references in
+  their stored order. You can fill an unset period on an imported act or append
+  a monthly act whose file has no attachment in the workspace. An explicit act
+  month binds its file to one attachment. Include the same period when repeating
+  an import.
   A standalone `{historicalPaymentIds:[...]}` reviews existing credits without
   replacing their raw bank data, invoices, allocations or the bank connection.
   A standalone `{tenantGroups:[...]}` creates or updates memberships by group ID.
@@ -278,6 +288,8 @@ The bot asks for any missing document parameters, then offers a one-use
 confirmation. A local invoice can be created or its existing PDF returned. A
 service act uses the existing invoice and adds no charge. The first successful
 generation stores the PDF on that invoice so it appears in the document check.
+An existing monthly PDF on a cumulative invoice can be retrieved for its
+explicit act month and contract.
 The reconciliation button opens the workspace's counterparty list, then a
 period picker and a one-use PDF confirmation. The act uses an inclusive date
 range and returns an unsigned PDF with opening balance, activity and closing

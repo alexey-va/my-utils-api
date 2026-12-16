@@ -94,9 +94,9 @@ func (s *Service) Import(ctx context.Context, owner string, request ImportReques
 				return conflict("Повторяется идентификатор счёта в импорте")
 			}
 			invoiceIDs[invoice.ID] = true
-			old, exists := findInvoice(*current, invoice.ID)
-			if exists && invoice.CreatedAt == "" {
-				invoice.CreatedAt = old.CreatedAt
+			index := slices.IndexFunc(current.Invoices, func(stored Invoice) bool { return stored.ID == invoice.ID })
+			if index >= 0 && invoice.CreatedAt == "" {
+				invoice.CreatedAt = current.Invoices[index].CreatedAt
 			}
 			if err := normalizeInvoice(&invoice, s.now()); err != nil {
 				return err
@@ -111,6 +111,18 @@ func (s *Service) Import(ctx context.Context, owner string, request ImportReques
 				if reference.Kind != "invoice" && reference.Kind != "act" && reference.Kind != "other" {
 					return invalid("Неизвестный вид документа")
 				}
+				if reference.ActPeriod != "" {
+					if reference.Kind != "act" {
+						return invalid("Период можно указать только для акта")
+					}
+					start, end, err := periodDates(reference.ActPeriod)
+					if err != nil {
+						return err
+					}
+					if start < invoice.PeriodStart || end > invoice.PeriodEnd {
+						return invalid("Месяц акта должен входить в период оказания услуг")
+					}
+				}
 				metadata, found := files[reference.ID]
 				if !found {
 					err := tx.QueryRow(ctx, `SELECT id,filename,mime_type,sha256,octet_length(data) FROM business_files WHERE owner_id=$1::uuid AND id=$2`, owner, reference.ID).Scan(&metadata.ID, &metadata.Filename, &metadata.MIMEType, &metadata.SHA256, &metadata.Size)
@@ -122,20 +134,12 @@ func (s *Service) Import(ctx context.Context, owner string, request ImportReques
 					}
 				}
 				metadata.Kind = reference.Kind
+				metadata.ActPeriod = reference.ActPeriod
 				invoice.Documents[i] = metadata
 			}
-			if exists {
-				// The service appends at most one generated act. Accept the original
-				// archive or its exact current version with that attachment included.
-				if last := len(old.Documents) - 1; last >= 0 && old.Documents[last].GeneratedServiceAct {
-					if len(invoice.Documents) == len(old.Documents) && invoice.Documents[last].ID == old.Documents[last].ID {
-						invoice.Documents[last].GeneratedServiceAct = true
-					} else {
-						old.Documents = old.Documents[:last]
-					}
-				}
-				if !reflect.DeepEqual(old, invoice) {
-					return conflict("Сохранённый счёт неизменяем: используйте отдельную архивную версию")
+			if index >= 0 {
+				if err := mergeImportedInvoice(current, index, invoice); err != nil {
+					return err
 				}
 				continue
 			}
@@ -186,4 +190,51 @@ func (s *Service) Import(ctx context.Context, owner string, request ImportReques
 		return tx.QueryRow(ctx, `SELECT count(*) FROM business_files WHERE owner_id=$1::uuid`, owner).Scan(&result.DocumentCount)
 	})
 	return result, err
+}
+
+func mergeImportedInvoice(current *state, index int, invoice Invoice) error {
+	const immutable = "Сохранённый счёт неизменяем: используйте отдельную архивную версию"
+	stored := &current.Invoices[index]
+	references := invoice.Documents
+	storedFields := *stored
+	storedFields.Documents, invoice.Documents = nil, nil
+	if !reflect.DeepEqual(storedFields, invoice) {
+		return conflict(immutable)
+	}
+
+	allowMonthlyActs := stored.IsCurrent && confirmedInvoice(*stored)
+	documents := slices.Clone(stored.Documents)
+	next := 0
+	for i, document := range stored.Documents {
+		// A generated act can be absent from an import of the original files.
+		if document.GeneratedServiceAct && (next == len(references) || document.ID != references[next].ID) {
+			continue
+		}
+		if next == len(references) {
+			return conflict(immutable)
+		}
+		reference := references[next]
+		next++
+		reference.GeneratedServiceAct = document.GeneratedServiceAct
+		if reference == document {
+			continue
+		}
+		if !allowMonthlyActs || document.GeneratedServiceAct || document.ActPeriod != "" || reference.ActPeriod == "" {
+			return conflict(immutable)
+		}
+		document.ActPeriod = reference.ActPeriod
+		if document != reference {
+			return conflict(immutable)
+		}
+		documents[i] = document
+	}
+
+	for _, reference := range references[next:] {
+		if !allowMonthlyActs || reference.Kind != "act" || reference.ActPeriod == "" {
+			return conflict(immutable)
+		}
+		documents = append(documents, reference)
+	}
+	stored.Documents = documents
+	return nil
 }

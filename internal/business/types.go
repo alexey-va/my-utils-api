@@ -57,6 +57,7 @@ type TenantGroup struct {
 type Document struct {
 	ID                  string `json:"id"`
 	Kind                string `json:"kind"`
+	ActPeriod           string `json:"actPeriod,omitempty"`
 	Filename            string `json:"filename"`
 	MIMEType            string `json:"mimeType"`
 	Size                int    `json:"size"`
