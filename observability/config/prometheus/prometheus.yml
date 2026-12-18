@@ -17,8 +17,10 @@ scrape_configs:
         labels:
           service_name: utils
           role: monitoring
-      - targets: ["31.44.9.177:9100"]
+      # Private Velocity endpoint over WireGuard. Preserve the logical instance across moves.
+      - targets: ["10.203.71.2:9100"]
         labels:
+          instance: "mc.rus-crafting.ru:9100"
           service_name: velocity
           role: proxy
       - targets: ["178.44.115.21:26800"]
@@ -54,8 +56,10 @@ scrape_configs:
     metrics_path: /proxyarc/metrics
     scrape_interval: 30s
     static_configs:
-      - targets: ["31.44.9.177:9100"]
+      # Private Velocity endpoint over WireGuard. Preserve the logical instance across moves.
+      - targets: ["10.203.71.2:9100"]
         labels:
+          instance: "mc.rus-crafting.ru:9100"
           server_name: velocity
 
   - job_name: blackbox_minecraft
@@ -64,7 +68,7 @@ scrape_configs:
       module: [minecraft]
     static_configs:
       - targets:
-          - 31.44.9.177:25565
+          - mc.rus-crafting.ru:25565
         labels:
           alias: velocity
       - targets:

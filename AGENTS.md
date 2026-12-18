@@ -85,5 +85,12 @@ For a push to `main`, Woodpecker waits for that exact commit's successful
 GitHub Actions run, performs only the production Docker deployment, and then
 requires the API container to be healthy on that exact revision with
 `restart: unless-stopped`.
-A push is not a test; do not push when the local gate is red. Secret changes,
-manual restarts and external infrastructure changes need separate authorization.
+Keep the local gate green before pushing. The owner authorizes routine delivery,
+monitoring updates and rollback within the requested work. If Woodpecker does
+not start, verify GitHub CI for the exact commit and rule out another deployment.
+Use the normal release script with health checks and rollback. Verify the active
+revision and affected routes. For RusCrafting network changes, follow the
+ruscrafting-networking skill, update the RCNet map and share current screenshots.
+Record each migration failure immediately with its cause, check and recovery.
+Keep existing restrictions on secrets, access changes, user data and unrelated
+infrastructure. Do not request approval again for an already authorized step.
