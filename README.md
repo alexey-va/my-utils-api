@@ -273,8 +273,8 @@ recovery playbook and its encrypted-key workflow live in
 
 ### RCNet server gateway
 
-The admin-only `/api/admin/network/v1` endpoints proxy RCNet through a fixed
-internal URL after the existing JWT, Redis session and administrator checks.
+The `/api/admin/network/v1` endpoints use the existing JWT, Redis session and
+administrator checks. Gateway requests are forwarded through a fixed internal URL.
 The admin-only `/api/network/v1/audit` endpoint exposes the gateway audit feed
 through the same proxy and attaches the authenticated My Utils user as the
 trusted web actor. The rest of the public `/api/network/v1` surface accepts
@@ -289,6 +289,23 @@ recorded as `api`, and actor identity headers are never forwarded from callers.
 over `RCNET_TOKEN`. Without `RCNET_URL`, the rest of the application starts
 normally and gateway routes return 503. Request/response limits are 2/4 MiB;
 redirects and caller-selected upstreams are rejected.
+
+#### RCNet topology snapshot
+
+`GET /api/admin/network/v1/topology` uses the existing ready-ADMIN session. It
+reads `/run/rcnet-topology/topology.json`, with a size limit of 256 KiB. The
+response includes nodes, routes, link status and up to 15 minutes of measurements
+at 30-second intervals. Measured links go stale when either the snapshot or the
+link observation is older than 90 seconds. Original timestamps and measurements
+remain in the response. An unavailable or invalid snapshot returns 503. All snapshot
+responses use `Cache-Control: no-store`.
+
+The VDS deploy script mounts the monitor's `/var/lib/rcnet-topology` state
+directory read-only in the API container. Docker creates the directory if needed,
+so the API starts before the first measurement is present. The monitor publishes
+the snapshot by atomically replacing a regular `topology.json` readable by
+container UID 10001. Its display fields contain fixed topology descriptions and
+summary metrics.
 
 Before deploying the production Compose overlay, install the RCNet gateway using
 `ruscrafting-ops/scripts/mc gateway install-gateway --host utils ... --apply`.

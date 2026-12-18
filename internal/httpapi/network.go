@@ -88,6 +88,7 @@ func NewNetworkProxy(config NetworkProxyConfig) (*NetworkProxy, error) {
 func (a *API) registerNetworkAdminRoutes(router chi.Router) {
 	router.Get("/api/admin/network/health", a.networkAdminHealth)
 	router.Route("/api/admin/network/v1", func(routes chi.Router) {
+		routes.Get("/topology", networkTopologyHandler(networkTopologyPath))
 		routes.Get("/nodes", a.networkForward("/v1/nodes", true))
 		routes.Get("/actions", a.networkForward("/v1/actions", true))
 		routes.Get("/activity", a.networkForward("/v1/activity", true))
