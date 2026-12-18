@@ -295,9 +295,13 @@ redirects and caller-selected upstreams are rejected.
 `GET /api/admin/network/v1/topology` uses the existing ready-ADMIN session. It
 reads `/run/rcnet-topology/topology.json`, with a size limit of 256 KiB. The
 response includes nodes, routes, link status and up to 15 minutes of measurements
-at 30-second intervals. Measured links go stale when either the snapshot or the
-link observation is older than 90 seconds. Original timestamps and measurements
-remain in the response. An unavailable or invalid snapshot returns 503. All snapshot
+at 30-second intervals. Observations expire after 90 seconds, except for Plan's
+anonymous health probe, which runs every 180 seconds and expires after 240.
+A snapshot older than 90 seconds makes all measured links stale, including Plan.
+A fresh snapshot is enriched with a bounded read of the RCNet node list.
+Only gateway availability, response time and the status of the Gercena agent
+are exposed. No agent jobs are created. A failed gateway lookup leaves the
+agent's state unknown. An unavailable or invalid snapshot returns 503. All snapshot
 responses use `Cache-Control: no-store`.
 
 The VDS deploy script mounts the monitor's `/var/lib/rcnet-topology` state

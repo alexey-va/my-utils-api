@@ -61,7 +61,7 @@ func TestNetworkTopologyServesAtomicFileAndProjectsDisplayFields(t *testing.T) {
 
 	dir := t.TempDir()
 	path := filepath.Join(dir, "topology.json")
-	handler := networkTopologyHandler(path)
+	handler := networkTopologyHandler(path, nil)
 	request := httptest.NewRequest(http.MethodGet, "/api/admin/network/v1/topology?path=ignored", strings.NewReader("ignored"))
 
 	get := func(wantStatus int) *httptest.ResponseRecorder {
@@ -145,6 +145,40 @@ func TestNetworkTopologyStaleKeepsMeasurementsAndTimestamps(t *testing.T) {
 	}
 }
 
+func TestNetworkTopologyPlanHealthKeepsItsOwnFreshnessWindow(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)
+	for _, test := range []struct {
+		name        string
+		snapshotAge time.Duration
+		linkAge     time.Duration
+		planState   string
+	}{
+		{"regular Plan interval", 0, 180 * time.Second, "ok"},
+		{"exact Plan threshold", 0, 240 * time.Second, "ok"},
+		{"older than Plan threshold", 0, 241 * time.Second, "stale"},
+		{"old snapshot overrides Plan interval", 91 * time.Second, 180 * time.Second, "stale"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := networkTopologyFixture(now.Add(-test.snapshotAge), now.Add(-test.linkAge))
+			var snapshot networkTopologySnapshot
+			if err := json.Unmarshal([]byte(fixture), &snapshot); err != nil {
+				t.Fatal(err)
+			}
+			plan := snapshot.Links[0]
+			plan.ID = "plan-link-plan-health"
+			snapshot.Links = append(snapshot.Links, plan)
+			if !snapshot.validateAndMarkStale(now) {
+				t.Fatal("snapshot rejected")
+			}
+			if normal, special := snapshot.Links[0].State, snapshot.Links[2].State; normal != "stale" || special != test.planState {
+				t.Fatalf("states = %s, %s, want stale, %s", normal, special, test.planState)
+			}
+		})
+	}
+}
+
 func TestNetworkTopologyRejectsInvalidSource(t *testing.T) {
 	t.Parallel()
 
@@ -169,7 +203,7 @@ func TestNetworkTopologyRejectsInvalidSource(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "topology.json")
 			writeTopologyFixture(t, path, test.data)
-			handler := networkTopologyHandler(path)
+			handler := networkTopologyHandler(path, nil)
 			response := httptest.NewRecorder()
 			handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/", nil))
 			if response.Code != http.StatusServiceUnavailable || response.Header().Get("Cache-Control") != "no-store" ||

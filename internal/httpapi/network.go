@@ -17,6 +17,7 @@ import (
 const (
 	maxNetworkRequestBytes  = 2 << 20
 	maxNetworkResponseBytes = 4 << 20
+	networkNodesPath        = "/v1/nodes"
 	networkProxyTimeout     = 40 * time.Second
 )
 
@@ -88,8 +89,8 @@ func NewNetworkProxy(config NetworkProxyConfig) (*NetworkProxy, error) {
 func (a *API) registerNetworkAdminRoutes(router chi.Router) {
 	router.Get("/api/admin/network/health", a.networkAdminHealth)
 	router.Route("/api/admin/network/v1", func(routes chi.Router) {
-		routes.Get("/topology", networkTopologyHandler(networkTopologyPath))
-		routes.Get("/nodes", a.networkForward("/v1/nodes", true))
+		routes.Get("/topology", networkTopologyHandler(networkTopologyPath, a.network))
+		routes.Get("/nodes", a.networkForward(networkNodesPath, true))
 		routes.Get("/actions", a.networkForward("/v1/actions", true))
 		routes.Get("/activity", a.networkForward("/v1/activity", true))
 		routes.Get("/doctor", a.networkForward("/v1/doctor", true))
@@ -113,7 +114,7 @@ func (a *API) registerNetworkAuditRoute(router chi.Router) {
 }
 
 func (a *API) registerNetworkPublicRoutes(router chi.Router) {
-	router.Get("/api/network/v1/nodes", a.networkForward("/v1/nodes", false))
+	router.Get("/api/network/v1/nodes", a.networkForward(networkNodesPath, false))
 	router.Get("/api/network/v1/actions", a.networkForward("/v1/actions", false))
 	router.Get("/api/network/v1/jobs", a.networkForward("/v1/jobs", false))
 	router.Post("/api/network/v1/jobs", a.networkForward("/v1/jobs", false))
@@ -179,6 +180,13 @@ func (e networkGatewayError) Error() string {
 	return "network gateway returned an error"
 }
 
+func (p *NetworkProxy) upstreamURL(path string) url.URL {
+	target := *p.baseURL
+	target.Path = strings.TrimRight(p.baseURL.Path, "/") + "/" + strings.TrimLeft(path, "/")
+	target.RawPath = ""
+	return target
+}
+
 func (p *NetworkProxy) forward(response http.ResponseWriter, request *http.Request, upstreamPath string, admin bool, actor NetworkActor) error {
 	var body []byte
 	var err error
@@ -192,9 +200,7 @@ func (p *NetworkProxy) forward(response http.ResponseWriter, request *http.Reque
 		return errNetworkPayloadTooLarge
 	}
 
-	target := *p.baseURL
-	target.Path = strings.TrimRight(p.baseURL.Path, "/") + "/" + strings.TrimLeft(upstreamPath, "/")
-	target.RawPath = ""
+	target := p.upstreamURL(upstreamPath)
 	target.RawQuery = request.URL.RawQuery
 	ctx, cancel := context.WithTimeout(request.Context(), p.timeout)
 	defer cancel()

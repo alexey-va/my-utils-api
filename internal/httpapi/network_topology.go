@@ -17,6 +17,8 @@ const (
 	maxNetworkTopologyBytes        = 256 << 10
 	networkTopologyIntervalSeconds = 30
 	networkTopologyWindowSeconds   = 900
+	networkTopologyStaleAfter      = 3 * networkTopologyIntervalSeconds * time.Second
+	networkTopologyPlanStaleAfter  = 240 * time.Second
 )
 
 type networkTopologySnapshot struct {
@@ -27,6 +29,7 @@ type networkTopologySnapshot struct {
 	Nodes           []networkTopologyNode  `json:"nodes"`
 	Routes          []networkTopologyRoute `json:"routes"`
 	Links           []networkTopologyLink  `json:"links"`
+	sourceStale     bool
 }
 
 type networkTopologyNode struct {
@@ -65,13 +68,16 @@ type networkTopologySample struct {
 	LossPct *float64 `json:"loss_pct"`
 }
 
-func networkTopologyHandler(path string) http.HandlerFunc {
-	return func(response http.ResponseWriter, _ *http.Request) {
+func networkTopologyHandler(path string, proxy *NetworkProxy) http.HandlerFunc {
+	return func(response http.ResponseWriter, request *http.Request) {
 		noStore(response)
 		snapshot, ok := readNetworkTopology(path, time.Now())
 		if !ok {
 			writeNetworkError(response, http.StatusServiceUnavailable, "Network topology is unavailable")
 			return
+		}
+		if !snapshot.sourceStale {
+			enrichTopologyControl(request.Context(), &snapshot, proxy)
 		}
 		writeJSON(response, http.StatusOK, snapshot)
 	}
@@ -143,7 +149,7 @@ func (snapshot *networkTopologySnapshot) validateAndMarkStale(now time.Time) boo
 		}
 	}
 
-	cutoff := now.Add(-3 * interval)
+	snapshot.sourceStale = generated.Before(now.Add(-networkTopologyStaleAfter))
 	links := make(map[string]bool, len(snapshot.Links))
 	for index := range snapshot.Links {
 		link := &snapshot.Links[index]
@@ -154,7 +160,11 @@ func (snapshot *networkTopologySnapshot) validateAndMarkStale(now time.Time) boo
 		if !ok || !link.valid(latestObservation) {
 			return false
 		}
-		if !observed.IsZero() && (generated.Before(cutoff) || observed.Before(cutoff)) {
+		staleAfter := networkTopologyStaleAfter
+		if link.ID == "plan-link-plan-health" {
+			staleAfter = networkTopologyPlanStaleAfter
+		}
+		if !observed.IsZero() && (snapshot.sourceStale || now.Sub(observed) > staleAfter) {
 			link.State = "stale"
 		}
 	}
