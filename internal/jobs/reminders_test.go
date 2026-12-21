@@ -1,18 +1,12 @@
-package temporal
+package jobs
 
 import (
-	"context"
-	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/alexey-va/my-utils-api/internal/health"
 	"github.com/alexey-va/my-utils-api/internal/workout"
-	"go.temporal.io/sdk/activity"
-	"go.temporal.io/sdk/converter"
-	"go.temporal.io/sdk/testsuite"
-	"go.temporal.io/sdk/workflow"
 )
 
 func TestEveningReminderUsesDiaryGaps(t *testing.T) {
@@ -67,40 +61,6 @@ func TestEveningReminderUsesDiaryGaps(t *testing.T) {
 	}
 }
 
-func TestEveningReminderCarriesCooldownEvenOnDeliveryFailure(t *testing.T) {
-	t.Parallel()
-	var suite testsuite.WorkflowTestSuite
-	env := suite.NewTestWorkflowEnvironment()
-	env.SetStartTime(time.Date(2026, time.November, 9, 19, 0, 0, 0, time.UTC))
-	want := ReminderState{LastAttempt: "2026-11-09", WeightDate: "2026-11-02"}
-	env.RegisterActivityWithOptions(func(_ context.Context, input ReminderInput, at time.Time) (reminderDecision, error) {
-		if input.ChatID != 42 || at.Format(time.DateTime) != "2026-11-09 20:00:00" {
-			return reminderDecision{}, errors.New("wrong reminder target")
-		}
-		return reminderDecision{State: want, Message: "Напоминание"}, nil
-	}, activity.RegisterOptions{Name: ChooseEveningReminderActivity})
-	sends := 0
-	env.RegisterActivityWithOptions(func(_ context.Context, input ReminderInput, _ time.Time, message string) (bool, error) {
-		if input.ChatID == 42 && message == "Напоминание" {
-			sends++
-		}
-		return true, errors.New("delivery outcome unknown")
-	}, activity.RegisterOptions{Name: DeliverEveningReminderActivity})
-
-	env.ExecuteWorkflow(EveningReminderWorkflow, ReminderInput{ChatID: 42, ZoneID: "UTC", Hour: 20})
-	var continued *workflow.ContinueAsNewError
-	if err := env.GetWorkflowError(); !errors.As(err, &continued) || sends != 1 {
-		t.Fatalf("expected continue-as-new after one send attempt, got error %v and %d sends", err, sends)
-	}
-	var next ReminderInput
-	if err := converter.GetDefaultDataConverter().FromPayloads(continued.Input, &next); err != nil {
-		t.Fatal(err)
-	}
-	if next.State.LastAttempt != want.LastAttempt || next.State.WeightDate != want.WeightDate {
-		t.Fatalf("next state = %#v, want %#v", next.State, want)
-	}
-}
-
 func TestEveningReminderRechecksDeliveryWindowAndSwitch(t *testing.T) {
 	t.Parallel()
 	enabled := true
@@ -131,5 +91,27 @@ func TestEveningReminderRechecksDeliveryWindowAndSwitch(t *testing.T) {
 	delete(a.Allowed, input.ChatID)
 	if due(friday) {
 		t.Fatal("delivery must stop if the recipient is no longer allowed")
+	}
+}
+
+func TestSkippedReminderDoesNotModifyPreviousGaps(t *testing.T) {
+	t.Parallel()
+	today := time.Date(2026, 11, 9, 20, 0, 0, 0, time.UTC)
+	state := ReminderState{ExerciseDates: map[string]string{"press": "2026-09-01"}}
+	grid := workout.Grid{Dates: []string{"2026-11-06"}, Rows: []workout.GridRow{{
+		ExerciseID: "press", ExerciseName: "Жим",
+		Cells: map[string]workout.Cell{"2026-10-19": {}, "2026-10-15": {}, "2026-10-08": {}},
+	}}}
+	decision := chooseEveningReminder(today, state, grid, nil)
+	if decision.State.ExerciseDates["press"] != "2026-10-19" || state.ExerciseDates["press"] != "2026-09-01" {
+		t.Fatalf("uncommitted decision changed the saved gaps: %v", state.ExerciseDates)
+	}
+
+	a := Activities{Allowed: map[int64]bool{42: true}, ReminderOn: func() bool { return true }}
+	input := ReminderInput{ChatID: 42, ZoneID: "UTC"}
+	for _, offset := range []time.Duration{-time.Second, time.Hour} {
+		if _, due, err := a.eveningReminderTime(input, today, today.Add(offset)); due || err != nil {
+			t.Fatalf("outside send window: offset=%v due=%v err=%v", offset, due, err)
+		}
 	}
 }

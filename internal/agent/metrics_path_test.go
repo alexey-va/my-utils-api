@@ -28,7 +28,7 @@ func (m *recordingMetrics) RecordTool(path, tool, status string, _ time.Duration
 	m.tools = append(m.tools, path+":"+tool+":"+status)
 }
 
-func TestTemporalMetricsPathFlowsThroughTurnAndTools(t *testing.T) {
+func TestInboxMetricsPathFlowsThroughTurnAndTools(t *testing.T) {
 	metrics := &recordingMetrics{}
 	llm := &fakeCompleter{responses: []openrouter.Response{decisionResponse("read", "готово")}}
 	turner := NewTurner(
@@ -39,17 +39,17 @@ func TestTemporalMetricsPathFlowsThroughTurnAndTools(t *testing.T) {
 		llm, &fakeConversation{}, &fakeTools{},
 	)
 	turner.SetMetrics(metrics)
-	ctx := WithMetricsPath(context.Background(), "temporal")
+	ctx := WithMetricsPath(context.Background(), "inbox")
 	if _, err := turner.Turn(ctx, 42, "покажи план", nil, false); err != nil {
 		t.Fatal(err)
 	}
-	if len(metrics.requests) != 1 || metrics.requests[0] != "temporal:received" {
+	if len(metrics.requests) != 1 || metrics.requests[0] != "inbox:received" {
 		t.Fatalf("request metrics = %#v", metrics.requests)
 	}
-	if len(metrics.turns) != 1 || metrics.turns[0] != "temporal:reply" {
+	if len(metrics.turns) != 1 || metrics.turns[0] != "inbox:reply" {
 		t.Fatalf("turn metrics = %#v", metrics.turns)
 	}
-	if len(metrics.llm) != 1 || metrics.llm[0] != "temporal" {
+	if len(metrics.llm) != 1 || metrics.llm[0] != "inbox" {
 		t.Fatalf("LLM metrics = %#v", metrics.llm)
 	}
 
@@ -59,7 +59,7 @@ func TestTemporalMetricsPathFlowsThroughTurnAndTools(t *testing.T) {
 	if _, err := tools.Execute(ctx, 42, "send_rich_message", map[string]any{"text": "ok"}, "отправь", false); err != nil {
 		t.Fatal(err)
 	}
-	if len(metrics.tools) != 1 || metrics.tools[0] != "temporal:send_rich_message:success" {
+	if len(metrics.tools) != 1 || metrics.tools[0] != "inbox:send_rich_message:success" {
 		t.Fatalf("tool metrics = %#v", metrics.tools)
 	}
 
@@ -68,13 +68,13 @@ func TestTemporalMetricsPathFlowsThroughTurnAndTools(t *testing.T) {
 	if _, err := failingTools.Execute(ctx, 42, "send_rich_message", map[string]any{"text": "ok"}, "отправь", false); err == nil {
 		t.Fatal("expected unavailable Telegram error")
 	}
-	if len(metrics.tools) != 2 || metrics.tools[1] != "temporal:send_rich_message:error" {
+	if len(metrics.tools) != 2 || metrics.tools[1] != "inbox:send_rich_message:error" {
 		t.Fatalf("failed tool metrics = %#v", metrics.tools)
 	}
 }
 
 func TestSandboxMetricsPathCannotBeOverridden(t *testing.T) {
-	if got := metricsPath(WithMetricsPath(context.Background(), "temporal"), true); got != "sandbox" {
+	if got := metricsPath(WithMetricsPath(context.Background(), "inbox"), true); got != "sandbox" {
 		t.Fatalf("sandbox metrics path = %q", got)
 	}
 }

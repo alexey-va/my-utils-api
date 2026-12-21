@@ -55,7 +55,7 @@ trap 'exit 143' TERM
 
 docker rename "$container" "$previous"
 docker stop --time 30 "$previous" >/dev/null
-docker run --detach --pull=never --restart=unless-stopped --network my-utils-vds --ip 172.29.50.10 \
+docker run --detach --pull=never --restart=unless-stopped --stop-timeout 30 --network my-utils-vds --ip 172.29.50.10 \
   --name "$container" --publish 127.0.0.1:18080:8080 --add-host host.docker.internal:172.29.50.1 \
   --env-file "$runtime_env" --mount type=bind,src=/srv/rcnet-vds/auth,dst=/run/rcnet,readonly \
   --volume /var/lib/rcnet-topology:/run/rcnet-topology:ro \

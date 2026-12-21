@@ -172,7 +172,7 @@ func TestTurnerHidesWorkflowReferenceButKeepsItInTheReceipt(t *testing.T) {
 	})}}
 	c := &fakeConversation{}
 	turner := testTurner(llm, c, &fakeTools{result: rawReceipt})
-	turner.config.TemporalEnabled = true
+	turner.config.NotificationsEnabled = true
 	result, err := turner.Turn(context.Background(), 1, "напомни завтра", nil, true)
 	if err != nil || result.Reply != "Напоминание запланировано на 08.11.2026 20:00." || len(llm.requests) != 1 {
 		t.Fatalf("result=%+v requests=%d err=%v", result, len(llm.requests), err)

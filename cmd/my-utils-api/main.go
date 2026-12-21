@@ -22,6 +22,7 @@ import (
 	"github.com/alexey-va/my-utils-api/internal/config"
 	"github.com/alexey-va/my-utils-api/internal/health"
 	"github.com/alexey-va/my-utils-api/internal/httpapi"
+	"github.com/alexey-va/my-utils-api/internal/jobs"
 	"github.com/alexey-va/my-utils-api/internal/migrate"
 	"github.com/alexey-va/my-utils-api/internal/observability"
 	"github.com/alexey-va/my-utils-api/internal/openrouter"
@@ -30,7 +31,6 @@ import (
 	"github.com/alexey-va/my-utils-api/internal/startup"
 	"github.com/alexey-va/my-utils-api/internal/store"
 	"github.com/alexey-va/my-utils-api/internal/telegram"
-	workflowtemporal "github.com/alexey-va/my-utils-api/internal/temporal"
 	"github.com/alexey-va/my-utils-api/internal/vpnbot"
 	"github.com/alexey-va/my-utils-api/internal/wireguard"
 	"github.com/alexey-va/my-utils-api/internal/workout"
@@ -139,12 +139,12 @@ func run(ctx context.Context) error {
 		Enabled: cfg.Auth.BootstrapAdmin.Enabled, Username: cfg.Auth.BootstrapAdmin.Username,
 		Password: cfg.Auth.BootstrapAdmin.Password, Email: cfg.Auth.BootstrapAdmin.Email,
 	})
-	var temporalService *workflowtemporal.Service
+	var scheduler *jobs.Service
 	runtimeSettings := settings.NewService(settings.AppCatalog(func(applyContext context.Context) error {
-		if temporalService == nil {
+		if scheduler == nil {
 			return nil
 		}
-		return temporalService.RefreshEveningReminders(applyContext)
+		return scheduler.RefreshEveningReminders(applyContext)
 	}), store.NewSettingsStore(pool))
 	workoutService := workout.NewService(pool)
 	healthService := health.NewService(pool)
@@ -162,7 +162,7 @@ func run(ctx context.Context) error {
 	}
 	wireGuardService := wireguard.NewService(pool, wireGuardCipher)
 	agentMemory := agent.NewMemory(pool, nil)
-	agentMemory.SetZoneID(func() string { return runtimeSettings.String(settings.TemporalZoneID) })
+	agentMemory.SetZoneID(func() string { return runtimeSettings.String(settings.ReminderZoneID) })
 	metrics := observability.NewMetrics()
 	metrics.RegisterWireGuard(wireGuardService)
 	reportRenderer := report.NewRenderer()
@@ -188,24 +188,21 @@ func run(ctx context.Context) error {
 	for _, userID := range cfg.Telegram.AllowedUserIDs {
 		allowedUsers[userID] = true
 	}
-	temporalActivities := &workflowtemporal.Activities{
-		Workout: workoutService, Health: healthService, Messenger: telegramClient,
-		Renderer: reportRenderer, Status: agentStatus, Metrics: metrics, Allowed: allowedUsers,
-		ReminderOn: func() bool { return runtimeSettings.Bool(settings.TemporalReminderEnabled) },
-	}
-	if cfg.Temporal.Enabled {
-		if telegramClient == nil {
-			return errors.New("MYUTILS_TEMPORAL_ENABLED requires MYUTILS_TELEGRAM_ENABLED")
+	if telegramClient != nil {
+		activities := &jobs.Activities{
+			Workout: workoutService, Health: healthService, Messenger: telegramClient,
+			Renderer: reportRenderer, Allowed: allowedUsers,
+			ReminderOn: func() bool { return runtimeSettings.Bool(settings.EveningReminderEnabled) },
 		}
-		temporalService = workflowtemporal.NewService(workflowtemporal.ServiceConfig{
-			Target: cfg.Temporal.Target, Namespace: cfg.Temporal.Namespace, TaskQueue: cfg.Temporal.TaskQueue,
+		scheduler = jobs.NewService(jobs.ServiceConfig{
+			Pool:           pool,
 			AllowedChatIDs: cfg.Telegram.AllowedUserIDs,
-			ZoneID:         func() string { return runtimeSettings.String(settings.TemporalZoneID) },
-			ReminderOn:     temporalActivities.ReminderOn,
-			ReminderHour:   func() int { return runtimeSettings.Int(settings.TemporalReminderHour) },
-			ReminderMinute: func() int { return runtimeSettings.Int(settings.TemporalReminderMinute) },
-		}, temporalActivities)
-		defer temporalService.Close()
+			ZoneID:         func() string { return runtimeSettings.String(settings.ReminderZoneID) },
+			ReminderOn:     activities.ReminderOn,
+			ReminderHour:   func() int { return runtimeSettings.Int(settings.EveningReminderHour) },
+			ReminderMinute: func() int { return runtimeSettings.Int(settings.EveningReminderMinute) },
+		}, activities)
+		defer scheduler.Close()
 	}
 	var turner *agent.AgentTurner
 	var autoCompactor *agent.AutoCompactor
@@ -232,14 +229,16 @@ func run(ctx context.Context) error {
 			func() int { return runtimeSettings.Int(settings.AgentCalendarDays) },
 			func() int { return runtimeSettings.Int(settings.AgentRecentEntries) },
 			func() int { return runtimeSettings.Int(settings.AgentProgressSessions) },
-			func() string { return runtimeSettings.String(settings.TemporalZoneID) },
+			func() string { return runtimeSettings.String(settings.ReminderZoneID) },
 		)
 		var delivery agent.ToolDelivery
+		var notifications agent.NotificationScheduler
 		if telegramClient != nil {
+			notifications = scheduler
 			delivery = report.NewDelivery(workoutService, reportRenderer, telegramClient)
 		}
-		toolService := agent.NewToolService(pool, workoutService, healthService, agentMemory, temporalService, delivery)
-		toolService.SetZoneID(func() string { return runtimeSettings.String(settings.TemporalZoneID) })
+		toolService := agent.NewToolService(pool, workoutService, healthService, agentMemory, notifications, delivery)
+		toolService.SetZoneID(func() string { return runtimeSettings.String(settings.ReminderZoneID) })
 		turner = agent.NewTurner(agent.TurnerConfig{
 			Model:             func() string { return runtimeSettings.String(settings.OpenRouterModel) },
 			MaxToolIterations: func() int { return runtimeSettings.Int(settings.OpenRouterMaxTools) },
@@ -247,7 +246,7 @@ func run(ctx context.Context) error {
 			SystemPrompt: func() string {
 				return settings.EffectiveAgentSystemPrompt(runtimeSettings.String(settings.AgentSystemPrompt))
 			},
-			TemporalEnabled: cfg.Temporal.Enabled,
+			NotificationsEnabled: scheduler != nil,
 		}, openRouterClient, contextualConversation, toolService)
 		turner.SetMetrics(metrics)
 		toolService.SetMetrics(metrics)
@@ -267,7 +266,6 @@ func run(ctx context.Context) error {
 		agentMemory.SetCompactor(compactor)
 		agentMemory.SetAutoCompactor(autoCompactor)
 	}
-	temporalActivities.Agent = turner
 	var telegramRunner *telegram.Runner
 	var vpnTelegramRunner *telegram.Runner
 	var vpnTelegramMenu *vpnbot.Service
@@ -275,39 +273,23 @@ func run(ctx context.Context) error {
 		if turner == nil {
 			return errors.New("OPENROUTER_API_KEY is required when Telegram is enabled")
 		}
-		var textHandler telegram.TextHandler
-		if temporalService != nil {
-			textHandler = func(dispatchContext context.Context, chatID, userID int64, text string) error {
-				if text != "/start" && agentStatus != nil {
-					agentStatus.Begin(dispatchContext, chatID)
-				}
-				_, dispatchErr := temporalService.StartAgentTurn(dispatchContext, workflowtemporal.AgentTurnInput{
-					ChatID: chatID, UserID: userID, Text: text, DeliverToTelegram: true,
-				})
-				if dispatchErr != nil && agentStatus != nil {
-					agentStatus.Complete(dispatchContext, chatID)
-				}
-				return dispatchErr
+		textHandler := func(dispatchContext context.Context, chatID, _ int64, text string) error {
+			if text == "/start" {
+				metrics.RecordAgentRequest("inbox", "received")
+				metrics.RecordAgentTurn("inbox", "start_command", 0)
+				_, err := telegramClient.SendHTMLMessage(dispatchContext, chatID, telegram.WorkoutStartMessage, "")
+				return err
 			}
-		} else {
-			textHandler = func(dispatchContext context.Context, chatID, userID int64, text string) error {
-				if text == "/start" {
-					metrics.RecordAgentRequest("direct", "received")
-					metrics.RecordAgentTurn("direct", "start_command", 0)
-					_, dispatchErr := telegramClient.SendHTMLMessage(dispatchContext, chatID, telegram.WorkoutStartMessage, "")
-					return dispatchErr
-				}
-				if agentStatus != nil {
-					agentStatus.Begin(dispatchContext, chatID)
-					dispatchContext = agent.WithTurnStatus(dispatchContext, agentStatus)
-				}
-				result, dispatchErr := turner.Turn(dispatchContext, chatID, text, nil, false)
-				if dispatchErr != nil {
-					return dispatchErr
-				}
-				_, dispatchErr = telegramClient.SendHTMLMessage(dispatchContext, chatID, agent.NormalizeReply(result.Reply), "")
-				return dispatchErr
+			turnContext, cancel := context.WithTimeout(dispatchContext, 6*time.Hour)
+			defer cancel()
+			agentStatus.Begin(turnContext, chatID)
+			turnContext = agent.WithTurnStatus(agent.WithMetricsPath(turnContext, "inbox"), agentStatus)
+			result, err := turner.Turn(turnContext, chatID, text, nil, false)
+			if err != nil {
+				return err
 			}
+			_, err = telegramClient.SendHTMLMessage(turnContext, chatID, agent.NormalizeReply(result.Reply), "")
+			return err
 		}
 		voiceResolver := telegram.NewVoiceResolver(
 			telegramClient,
@@ -321,7 +303,7 @@ func run(ctx context.Context) error {
 		dispatcher := telegram.NewInboundHandler(allowedUsers, telegramClient, voiceResolver, func() {
 			metrics.RecordAgentRequest("none", "rejected")
 		}, textHandler)
-		telegramRunner = telegram.NewRunner(telegramClient, dispatcher, cfg.Telegram.PollingEnabled)
+		telegramRunner = telegram.NewDurableRunner(telegramClient, dispatcher, cfg.Telegram.PollingEnabled, pool)
 		defer telegramRunner.Close()
 	}
 	if cfg.VPNTelegram.Enabled {
@@ -360,8 +342,8 @@ func run(ctx context.Context) error {
 	}
 
 	warmers := []startup.Warmer{migrationsRunner, adminBootstrap, runtimeSettings, tokens, sessions}
-	if temporalService != nil {
-		warmers = append(warmers, temporalService)
+	if scheduler != nil {
+		warmers = append(warmers, scheduler)
 	}
 	if telegramRunner != nil {
 		warmers = append(warmers, telegramRunner)

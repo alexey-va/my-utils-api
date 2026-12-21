@@ -16,7 +16,7 @@ Git-репозиториях. Этот документ описывает гр�
 | Runtime settings UI | `src/features/properties/` | `AdminSettingsController` |
 | Agent-memory UI | `src/features/agents/` | `AdminAgentMemoryController` |
 | Business invoices/payments/files | `src/features/business/` | `internal/business/`, `internal/httpapi/business.go` ([contract](BUSINESS.md)) |
-| Grafana/Temporal embeds | `src/config/grafana.ts`, `temporal.ts` | production infrastructure |
+| Grafana embed | `src/config/grafana.ts` | production infrastructure |
 
 ## Stable production paths
 
@@ -25,8 +25,8 @@ Git-репозиториях. Этот документ описывает гр�
 | `/` | SPA workout page |
 | `/api/**` | Go API |
 | `/grafana/**` | Grafana |
-| `/temporal/**` | Temporal UI |
-| `/workflows` | SPA page embedding `/temporal/` |
+| `/temporal/**` | Retired UI, HTTP 410 |
+| `/workflows` | Administrator-only alias for `/properties` |
 | `/business` | administrator-only SPA accounting workspace; `/api/admin/business/**` uses ready-ADMIN and owner checks |
 
 Frontend endpoint constants already begin with `/api/`. In production use an

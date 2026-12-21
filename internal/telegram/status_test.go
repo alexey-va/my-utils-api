@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
@@ -14,6 +15,7 @@ type fakeStatusBot struct {
 	deleted      []int
 	typing       int
 	editErr      error
+	onDelete     func(context.Context) error
 }
 
 func (f *fakeStatusBot) SendHTMLMessage(_ context.Context, chatID int64, text, _ string) (int, error) {
@@ -44,8 +46,11 @@ func TestStatusMessengerDoesNotOrphanStatusWhenEditFails(t *testing.T) {
 		t.Fatal("original status message id was discarded after a transient edit failure")
 	}
 }
-func (f *fakeStatusBot) DeleteMessage(_ context.Context, _ int64, messageID int) error {
+func (f *fakeStatusBot) DeleteMessage(ctx context.Context, _ int64, messageID int) error {
 	f.deleted = append(f.deleted, messageID)
+	if f.onDelete != nil {
+		return f.onDelete(ctx)
+	}
 	return nil
 }
 func (f *fakeStatusBot) SendTyping(context.Context, int64) error { f.typing++; return nil }
@@ -71,5 +76,47 @@ func TestStatusMessengerKeepsOneEditableMessageAndCleansItUp(t *testing.T) {
 	status.Complete(ctx, 42)
 	if len(bot.deleted) != 1 || server.Exists("agent:status:42") {
 		t.Fatalf("deleted=%#v redisExists=%v", bot.deleted, server.Exists("agent:status:42"))
+	}
+}
+
+func TestStatusMessengerCompleteStopsWhenTurnContextIsCanceled(t *testing.T) {
+	server := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	started := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	bot := &fakeStatusBot{onDelete: func(ctx context.Context) error {
+		close(started)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-release:
+			return nil
+		}
+	}}
+	status := NewStatusMessenger(bot, client)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	status.Begin(ctx, 42)
+
+	done := make(chan struct{})
+	go func() {
+		status.Complete(ctx, 42)
+		close(done)
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("status deletion did not start")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("status deletion did not stop with the turn")
+	}
+	if !server.Exists("agent:status:42") {
+		t.Fatal("the next turn lost the ID of the status message")
 	}
 }

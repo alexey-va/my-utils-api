@@ -134,8 +134,8 @@ func (a *API) importWeight(response http.ResponseWriter, request *http.Request) 
 
 func (a *API) today() time.Time {
 	zone := "Europe/Moscow"
-	if a.settings != nil && a.settings.String(settings.TemporalZoneID) != "" {
-		zone = a.settings.String(settings.TemporalZoneID)
+	if a.settings != nil && a.settings.String(settings.ReminderZoneID) != "" {
+		zone = a.settings.String(settings.ReminderZoneID)
 	}
 	location, err := time.LoadLocation(zone)
 	if err != nil {

@@ -31,7 +31,7 @@ func (*recordingScheduler) SendNow(context.Context, int64, string) (string, erro
 func (*recordingScheduler) Schedule(context.Context, int64, string, string) (string, error) {
 	return "", nil
 }
-func (*recordingScheduler) Cancel(context.Context, string) (bool, error) { return false, nil }
+func (*recordingScheduler) Cancel(context.Context, int64, string) (bool, error) { return false, nil }
 func (s *recordingScheduler) SendWeeklyReportNow(_ context.Context, chatID int64) (string, error) {
 	s.weeklyReportChatID = chatID
 	return "Субботние графики шагов и веса отправляются сейчас (workflow go-v1-weekly-health-report-now-test).", nil

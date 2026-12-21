@@ -3,6 +3,7 @@ package telegram
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -90,4 +91,27 @@ func TestRunnerRejectsNonTextMessage(t *testing.T) {
 	if len(bot.messages) != 1 {
 		t.Fatalf("messages = %#v", bot.messages)
 	}
+}
+
+func TestInboxDispatchContextDrainsForEighteenSeconds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		intake, stopIntake := context.WithCancel(t.Context())
+		defer stopIntake()
+		dispatch, stopDispatch := inboxDispatchContext(intake)
+		defer stopDispatch()
+
+		stopIntake()
+		synctest.Wait()
+		time.Sleep(18*time.Second - time.Nanosecond)
+		synctest.Wait()
+		if err := dispatch.Err(); err != nil {
+			t.Fatalf("dispatch canceled before drain deadline: %v", err)
+		}
+
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if err := dispatch.Err(); err != context.Canceled {
+			t.Fatalf("dispatch context at drain deadline = %v, want canceled", err)
+		}
+	})
 }

@@ -11,13 +11,13 @@ Go REST API for [my-utils](https://github.com/alexey-va/my-utils).
 - **Go 1.26** — один статический application binary;
 - **PostgreSQL 16** — users, workout, health, settings, agent memory; SQL-миграции совместимы с существующей таблицей Flyway history;
 - **Redis 7** — JWT access sessions and sliding refresh sessions;
-- **Temporal Go SDK** — agent turns, reminders, notifications and Saturday reports;
+- **Go workers on PostgreSQL** — the Telegram inbox, reminders, notifications and Saturday reports;
 - **OpenRouter + Telegram Bot API** — прямые HTTP-клиенты без JVM/Chromium.
 
 ## Run everything in Docker
 
 ```bash
-DOCKER_BUILDKIT=1 docker compose up -d --build
+DOCKER_BUILDKIT=1 docker compose -f docker-compose.yml -f docker-compose.bundled.yml up -d --build
 ```
 
 | Service | URL |
@@ -25,13 +25,11 @@ DOCKER_BUILDKIT=1 docker compose up -d --build
 | API | http://localhost:8080 |
 | Postgres | localhost:5432 (`myutils` / `myutils`) |
 | Redis | localhost:6379 |
-| Temporal | `localhost:7233` (gRPC) |
-| Temporal UI | http://localhost:8233 |
 
 ```bash
-docker compose up -d --build api  # rebuild API
+docker compose -f docker-compose.yml -f docker-compose.bundled.yml up -d --build api
 docker compose logs -f api
-docker compose down
+docker compose -f docker-compose.yml -f docker-compose.bundled.yml down
 ```
 
 Health: `GET http://localhost:8080/api/health`. Container healthcheck invokes
@@ -66,8 +64,8 @@ The HTTP listener opens only after all startup warmers succeed, in order:
 3. runtime settings cache;
 4. JWT sign/verify warmup;
 5. Redis session write/read/delete probe;
-6. Temporal worker and recurring workflow bootstrap;
-7. Telegram polling runner.
+6. scheduled jobs for enabled Telegram users
+7. Telegram inbox recovery and polling.
 
 A failed dependency therefore fails the container before it can report ready.
 
@@ -102,24 +100,24 @@ weight through `POST /api/health/weight/import`. It sends grouped daily values
 as a multiline string in the empty JSON key; the final line is today. Blank or
 zero lines preserve missing calendar days.
 
-## Telegram agent and Temporal
+## Telegram agent and scheduled jobs
 
-Telegram uses long polling and accepts text or voice messages. Allowed voice
-messages are downloaded with a 20 MB limit, transcribed through OpenRouter STT,
-then queued with text messages in one durable FIFO per chat. The shared agent
+The main bot stores incoming updates in PostgreSQL before advancing the Telegram
+polling offset. Each chat has its own FIFO. The worker checks access before
+downloading voice files (20 MB limit) and transcribing them through OpenRouter STT.
+The shared agent
 interprets each request as a typed plan, checks it before execution, and returns
 actual service receipts for writes. Complete recent user turns stay verbatim;
 older exact calls and failures remain retrievable from the archive after
-compaction. A direct request for the Saturday charts starts a disposable
-Temporal workflow through `send_weekly_health_report`; it invokes the same
-weekly-report activity as the recurring schedule and sends the same steps and
-body-weight PNGs. See [the agent contract](docs/ARCHITECTURE.md#telegram-and-agent).
+compaction. An explicit request via `send_weekly_health_report` uses the
+same report renderer as the Saturday schedule. See [the agent contract](docs/ARCHITECTURE.md#telegram-and-agent).
 
-All Go workers poll task queue `myutils-go-v1`. Workflow IDs use the `go-v1-`
-generation marker. Startup deliberately does not query, terminate, signal or
-reuse histories created by the removed Kotlin worker.
+The Telegram inbox and scheduler run inside the API and use the existing
+PostgreSQL database. Run one active polling instance. Pending messages survive
+restarts. An interrupted turn with possible writes is flagged for review,
+without automatic replay. Retain the existing `temporal.*` settings keys.
 
-For every allowed Telegram user, the weekly workflow sends 90-day steps and
+For every allowed Telegram user the schedule sends 90-day steps and
 body-weight PNGs each Saturday at 12:00 in `temporal.zone-id`. Steps include a
 table for the latest ten calendar days with placeholders; weight includes the
 latest ten actual measurements.
@@ -133,8 +131,6 @@ latest ten actual measurements.
 | `TELEGRAM_FILE_UPLOAD_TOKEN` | Optional override for file delivery |
 | `OPENROUTER_API_KEY` | OpenRouter API key |
 | `OPENROUTER_PROXY_*` | Optional HTTP proxy for OpenRouter |
-| `MYUTILS_TEMPORAL_ENABLED` | Enable Temporal workers |
-| `TEMPORAL_TARGET` | Temporal frontend address |
 
 Agent model, `openrouter.transcription-model`, retry policy, recent memory,
 compaction threshold and reminders are runtime settings in PostgreSQL. Change
@@ -223,13 +219,13 @@ the login page.
 
 ## Deployment
 
-Push to `main` starts Woodpecker: tests and vet run first, then the server-side
-deploy script builds the multi-stage Go image. `docker-compose.jenkins.yml`
+On a push to `main`, Woodpecker waits for GitHub Actions on the same commit
+before running `deploy-vds.sh` with a health check and rollback. `docker-compose.jenkins.yml`
 keeps a historical filename; Jenkins is not the active CI.
 
 | File | Purpose |
 | --- | --- |
-| `docker-compose.yml` | local API + Temporal |
+| `docker-compose.yml` | local API with external PostgreSQL and Redis |
 | `docker-compose.bundled.yml` | add local PostgreSQL + Redis |
 | `docker-compose.dev.yml` | infrastructure for host Go process |
 | `docker-compose.jenkins.yml` | production topology |

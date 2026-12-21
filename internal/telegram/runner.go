@@ -43,6 +43,7 @@ type Runner struct {
 	bot        Bot
 	dispatcher Dispatcher
 	polling    bool
+	inbox      *durableInbox
 	ctx        context.Context
 	cancel     context.CancelFunc
 	mu         sync.Mutex
@@ -52,8 +53,14 @@ type Runner struct {
 }
 
 func NewRunner(bot Bot, dispatcher Dispatcher, polling bool) *Runner {
+	r := newRunner(bot, dispatcher, polling)
+	r.queues = make(map[int64]chan InboundMessage)
+	return r
+}
+
+func newRunner(bot Bot, dispatcher Dispatcher, polling bool) *Runner {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Runner{bot: bot, dispatcher: dispatcher, polling: polling, ctx: ctx, cancel: cancel, queues: make(map[int64]chan InboundMessage)}
+	return &Runner{bot: bot, dispatcher: dispatcher, polling: polling, ctx: ctx, cancel: cancel}
 }
 
 func (r *Runner) Name() string { return "telegram-long-polling" }
@@ -62,30 +69,55 @@ func (r *Runner) Warm(ctx context.Context) error {
 	if !r.polling {
 		return nil
 	}
-	if err := r.bot.DeleteWebhook(ctx, true); err != nil {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.started || r.ctx.Err() != nil {
+		return nil
+	}
+	if r.inbox != nil {
+		if err := r.inbox.recover(ctx); err != nil {
+			return err
+		}
+		r.cancel()
+		r.ctx, r.cancel = context.WithCancel(ctx)
+	}
+	if err := r.bot.DeleteWebhook(ctx, r.inbox == nil); err != nil {
 		slog.WarnContext(ctx, "Telegram deleteWebhook failed; long polling will still start", "error", err)
 	}
-	r.mu.Lock()
-	if !r.started {
-		r.started = true
+	r.started = true
+	r.wait.Add(1)
+	go r.pollLoop()
+	if r.inbox != nil {
 		r.wait.Add(1)
-		go r.pollLoop()
+		go r.consumeInbox()
 	}
-	r.mu.Unlock()
 	return nil
 }
 
 func (r *Runner) Close() {
+	r.mu.Lock()
 	r.cancel()
+	r.mu.Unlock()
 	r.wait.Wait()
 }
 
 func (r *Runner) pollLoop() {
 	defer r.wait.Done()
 	var offset int64
-	for {
-		if r.ctx.Err() != nil {
-			return
+	var lastReceivedAt, nextPruneAt time.Time
+	for r.ctx.Err() == nil {
+		if r.inbox != nil {
+			now := time.Now()
+			if now.Sub(lastReceivedAt) >= telegramUpdateLifetime {
+				offset = 0
+			}
+			if !now.Before(nextPruneAt) {
+				r.inbox.prune(r.ctx)
+				nextPruneAt = now.Add(time.Hour)
+			}
+			if r.ctx.Err() != nil {
+				return
+			}
 		}
 		updates, err := r.bot.GetUpdates(r.ctx, offset, 30)
 		if err != nil {
@@ -93,53 +125,87 @@ func (r *Runner) pollLoop() {
 				return
 			}
 			slog.WarnContext(r.ctx, "Telegram polling failed", "error", err)
-			timer := time.NewTimer(time.Second)
-			select {
-			case <-r.ctx.Done():
-				timer.Stop()
+			if r.inbox != nil {
+				offset = 0
+			}
+			if !waitToRetry(r.ctx) {
 				return
-			case <-timer.C:
 			}
 			continue
+		}
+		if r.inbox != nil {
+			lastReceivedAt = time.Now()
+			if !r.persistInboxBatch(updates) {
+				return
+			}
+			// A successful empty poll confirmed the last batch. Telegram can
+			// start numbering from a new ID after a week without updates.
+			offset = 0
 		}
 		for _, update := range updates {
 			if update.UpdateID >= offset {
 				offset = update.UpdateID + 1
 			}
-			r.routeUpdate(update)
+			if r.inbox == nil {
+				r.routeUpdate(update)
+			}
 		}
 	}
 }
 
+func waitToRetry(ctx context.Context) bool {
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 func (r *Runner) routeUpdate(update Update) {
+	message, callbackID, ok := decodeUpdate(update)
+	if !ok {
+		return
+	}
+	if message.Callback {
+		_ = r.bot.AnswerCallback(r.ctx, callbackID)
+	}
+	if message.Text == "" && message.Voice == nil {
+		_ = r.rejectUnsupported(r.ctx, message.ChatID)
+		return
+	}
+	r.enqueue(message)
+}
+
+func (r *Runner) rejectUnsupported(ctx context.Context, chatID int64) error {
+	_, err := r.bot.SendHTMLMessage(ctx, chatID, "❌ Я понимаю только текстовые и голосовые сообщения.", "")
+	return err
+}
+
+func decodeUpdate(update Update) (InboundMessage, string, bool) {
 	if callback := update.CallbackQuery; callback != nil {
 		if callback.From == nil || callback.Message == nil || strings.TrimSpace(callback.Data) == "" {
-			return
+			return InboundMessage{}, "", false
 		}
-		_ = r.bot.AnswerCallback(r.ctx, callback.ID)
-		message := inboundMessage(callback.Message.Chat, *callback.From, int(callback.Message.MessageID), strings.TrimSpace(callback.Data), nil)
+		message := inboundMessage(callback.Message.Chat, *callback.From, int(callback.Message.MessageID), callback.Data, nil)
 		message.Callback = true
-		r.enqueue(message)
-		return
+		return message, callback.ID, true
 	}
 	message := update.Message
 	if message == nil {
 		message = update.EditedMessage
 	}
 	if message == nil || message.From == nil {
-		return
+		return InboundMessage{}, "", false
 	}
-	text := strings.TrimSpace(message.Text)
-	if text != "" {
-		r.enqueue(inboundMessage(message.Chat, *message.From, int(message.MessageID), text, nil))
-		return
-	}
-	if message.Voice != nil && strings.TrimSpace(message.Voice.FileID) != "" {
+	input := inboundMessage(message.Chat, *message.From, int(message.MessageID), message.Text, nil)
+	if input.Text == "" && message.Voice != nil && strings.TrimSpace(message.Voice.FileID) != "" {
 		voice := *message.Voice
-		r.enqueue(inboundMessage(message.Chat, *message.From, int(message.MessageID), "", &voice))
-		return
+		input.Voice = &voice
 	}
-	_, _ = r.bot.SendHTMLMessage(r.ctx, message.Chat.ID, "❌ Я понимаю только текстовые и голосовые сообщения.", "")
+	return input, "", true
 }
 
 func inboundMessage(chat Chat, user User, messageID int, text string, voice *Voice) InboundMessage {

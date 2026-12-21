@@ -23,10 +23,10 @@ func TestMetricsExposeGoProcessAndHTTPSeries(t *testing.T) {
 		}
 	}
 	for _, labelSet := range []string{
-		`agent_requests_total{application="my-utils-api",outcome="received",path="temporal"} 0`,
+		`agent_requests_total{application="my-utils-api",outcome="received",path="inbox"} 0`,
 		`agent_requests_total{application="my-utils-api",outcome="rejected",path="none"} 0`,
-		`agent_turns_total{application="my-utils-api",outcome="start_command",path="temporal"} 0`,
-		`agent_llm_steps_total{application="my-utils-api",path="temporal"} 0`,
+		`agent_turns_total{application="my-utils-api",outcome="start_command",path="inbox"} 0`,
+		`agent_llm_steps_total{application="my-utils-api",path="inbox"} 0`,
 	} {
 		if !strings.Contains(string(body), labelSet) {
 			t.Fatalf("metrics missing eager series %s", labelSet)

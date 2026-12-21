@@ -2,7 +2,7 @@ package agent
 
 import "github.com/alexey-va/my-utils-api/internal/openrouter"
 
-func ToolDefinitions(temporalEnabled bool) []openrouter.Tool {
+func ToolDefinitions(notificationsEnabled bool) []openrouter.Tool {
 	type property = map[string]any
 	definition := func(name, description string, properties property, required ...string) openrouter.Tool {
 		parameters := map[string]any{"type": "object", "properties": properties, "additionalProperties": false}
@@ -34,7 +34,7 @@ func ToolDefinitions(temporalEnabled bool) []openrouter.Tool {
 		definition("send_progress_chart", "PNG-график прогресса и отправка в чат.", property{"exercise_name": text("Упражнение"), "recent_sessions": integer("Количество сессий")}, "exercise_name"),
 		definition("estimate_1rm", "Оценка одноповторного максимума по последней или указанной сессии.", property{"exercise_name": text("Упражнение"), "date": text("Дата YYYY-MM-DD")}, "exercise_name"),
 	}
-	if temporalEnabled {
+	if notificationsEnabled {
 		tools = append(tools,
 			definition("send_weekly_health_report", "Отправить в текущий чат те же два PNG шагов и веса, что приходят по субботам.", property{}),
 			definition("send_notification", "Сразу отправить сообщение в чат.", property{"message": text("Сообщение")}, "message"),

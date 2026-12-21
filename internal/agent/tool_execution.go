@@ -70,7 +70,7 @@ func (s *ToolService) ExecutePlanRecorded(ctx context.Context, chatID int64, cal
 		}
 	}
 	if !sandbox && hasExternal && hasDatabase {
-		return nil, errors.New("план нельзя выполнить: Telegram/Temporal-действия нельзя смешивать с изменением дневника")
+		return nil, errors.New("план нельзя выполнить: отправку сообщений и напоминания нельзя смешивать с изменением дневника")
 	}
 	if hasDatabase {
 		return s.executeDatabasePlan(ctx, chatID, normalized, sandbox)

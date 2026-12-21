@@ -3,17 +3,6 @@
 # !override — replace base compose ports (merge would keep 8080:8080 and break vs reposilite).
 # Postgres + Redis: native systemd on utils (127.0.0.1:15432 / :16379). See mcserver push-myutils-datastores.sh.
 services:
-  temporal:
-    ports: !override
-      - "127.0.0.1:17233:7233"
-
-  temporal-ui:
-    ports: !override
-      - "127.0.0.1:18233:8080"
-    environment:
-      TEMPORAL_UI_PUBLIC_PATH: /temporal
-      TEMPORAL_CORS_ORIGINS: "http://localhost:5173,http://127.0.0.1:5173,https://utils.alexeyav.ru,http://utils.alexeyav.ru,https://temporal.alexeyav.ru,http://temporal.alexeyav.ru"
-
   api:
     ports: !override
       - "127.0.0.1:18080:8080"
@@ -36,7 +25,5 @@ services:
       OPENROUTER_PROXY_ENABLED: "true"
       OPENROUTER_PROXY_HOST: "91.197.0.191"
       OPENROUTER_PROXY_PORT: "8888"
-      MYUTILS_TEMPORAL_ENABLED: "true"
-      TEMPORAL_TARGET: "temporal:7233"
     extra_hosts:
       - "host.docker.internal:host-gateway"

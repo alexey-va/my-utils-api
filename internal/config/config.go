@@ -27,7 +27,6 @@ type Config struct {
 	Telegram    Telegram
 	VPNTelegram VPNTelegram
 	OpenRouter  OpenRouter
-	Temporal    Temporal
 	WireGuard   WireGuard
 	RCNet       RCNet
 }
@@ -126,13 +125,6 @@ type HTTPProxy struct {
 	Port    int
 }
 
-type Temporal struct {
-	Enabled   bool
-	Target    string
-	Namespace string
-	TaskQueue string
-}
-
 type WireGuard struct {
 	CredentialsEncryptionKey string
 }
@@ -196,10 +188,6 @@ func Load(lookup LookupEnv) (Config, error) {
 		return Config{}, errors.New("MYUTILS_REFRESH_SESSION_DAYS must be a positive integer")
 	}
 	refreshCookieSecure, err := getBool("MYUTILS_REFRESH_COOKIE_SECURE", environment == "production")
-	if err != nil {
-		return Config{}, err
-	}
-	temporalEnabled, err := getBool("MYUTILS_TEMPORAL_ENABLED", false)
 	if err != nil {
 		return Config{}, err
 	}
@@ -298,12 +286,6 @@ func Load(lookup LookupEnv) (Config, error) {
 				Host:    strings.TrimSpace(get("OPENROUTER_PROXY_HOST", "")),
 				Port:    proxyPort,
 			},
-		},
-		Temporal: Temporal{
-			Enabled:   temporalEnabled,
-			Target:    strings.TrimSpace(get("TEMPORAL_TARGET", "127.0.0.1:7233")),
-			Namespace: strings.TrimSpace(get("TEMPORAL_NAMESPACE", "default")),
-			TaskQueue: "myutils-go-v1",
 		},
 		WireGuard: WireGuard{CredentialsEncryptionKey: get("WIREGUARD_CREDENTIALS_ENCRYPTION_KEY", "")},
 		RCNet:     RCNet{URL: rcnetURL, Token: rcnetToken},

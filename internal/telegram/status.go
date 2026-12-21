@@ -54,15 +54,20 @@ func (s *StatusMessenger) ComposingReply(ctx context.Context, chatID int64) {
 	s.update(ctx, chatID, "Формирую ответ…")
 }
 
-func (s *StatusMessenger) Complete(_ context.Context, chatID int64) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+func (s *StatusMessenger) Complete(ctx context.Context, chatID int64) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	if ctx.Err() != nil {
+		return
+	}
 	if messageID, ok := s.load(ctx, chatID); ok {
 		if err := s.bot.DeleteMessage(ctx, chatID, messageID); err != nil {
 			slog.WarnContext(ctx, "delete Telegram agent status failed", "chatId", chatID, "error", err)
 		}
 	}
-	s.clear(ctx, chatID)
+	if ctx.Err() == nil {
+		s.clear(ctx, chatID)
+	}
 }
 
 func (s *StatusMessenger) reset(ctx context.Context, chatID int64) {

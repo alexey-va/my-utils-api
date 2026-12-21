@@ -26,7 +26,7 @@ type NotificationScheduler interface {
 	SendNow(context.Context, int64, string) (string, error)
 	SendWeeklyReportNow(context.Context, int64) (string, error)
 	Schedule(context.Context, int64, string, string) (string, error)
-	Cancel(context.Context, string) (bool, error)
+	Cancel(context.Context, int64, string) (bool, error)
 }
 
 type ToolDelivery interface {
@@ -278,20 +278,20 @@ func (s *ToolService) executeReal(ctx context.Context, chatID int64, name string
 		}
 	case "send_notification":
 		if s.scheduler == nil {
-			return "", errors.New("Temporal выключен — уведомление не отправлено")
+			return "", errors.New("Планировщик выключен — уведомление не отправлено")
 		}
 		return s.scheduler.SendNow(ctx, chatID, requiredString(args, "message"))
 	case "schedule_notification":
 		if s.scheduler == nil {
-			return "", errors.New("Temporal выключен — напоминание не запланировано")
+			return "", errors.New("Планировщик выключен — напоминание не запланировано")
 		}
 		return s.scheduler.Schedule(ctx, chatID, requiredString(args, "message"), requiredString(args, "deliver_at"))
 	case "cancel_notification":
 		if s.scheduler == nil {
-			return "", errors.New("Temporal выключен")
+			return "", errors.New("Планировщик выключен")
 		}
 		workflowID := requiredString(args, "workflow_id")
-		cancelled, err := s.scheduler.Cancel(ctx, workflowID)
+		cancelled, err := s.scheduler.Cancel(ctx, chatID, workflowID)
 		if err != nil {
 			return "", err
 		}
@@ -301,7 +301,7 @@ func (s *ToolService) executeReal(ctx context.Context, chatID int64, name string
 		return "Отменил напоминание.", nil
 	case "send_weekly_health_report":
 		if s.scheduler == nil {
-			return "", errors.New("Temporal выключен — графики не отправлены")
+			return "", errors.New("Планировщик выключен — графики не отправлены")
 		}
 		return s.scheduler.SendWeeklyReportNow(ctx, chatID)
 	case "send_rich_message":

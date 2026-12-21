@@ -55,11 +55,11 @@ func NewMetrics() *Metrics {
 		metrics.agentToolCalls, metrics.agentToolDuration, metrics.agentToolMax,
 	)
 	// Keep dashboard series present even before the first Telegram request.
-	for _, path := range []string{"direct", "temporal", "none"} {
+	for _, path := range []string{"direct", "inbox", "none"} {
 		metrics.agentRequests.WithLabelValues(path, "received").Add(0)
 		metrics.agentRequests.WithLabelValues(path, "rejected").Add(0)
 	}
-	for _, path := range []string{"direct", "temporal"} {
+	for _, path := range []string{"direct", "inbox"} {
 		for _, outcome := range []string{"reply", "tool_limit", "start_command", "prelude_reply", "rejected"} {
 			metrics.agentTurns.WithLabelValues(path, outcome).Add(0)
 		}

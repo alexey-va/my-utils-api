@@ -1,9 +1,10 @@
-package temporal
+package jobs
 
 import (
 	"context"
 	"fmt"
 	"html"
+	"maps"
 	"time"
 
 	"github.com/alexey-va/my-utils-api/internal/health"
@@ -17,7 +18,7 @@ const (
 	exerciseGapDays      = 21
 )
 
-// ReminderState is carried across daily runs of the per-chat workflow.
+// ReminderState is retained per chat even while reminders are paused.
 // The dates identify the gaps already mentioned in Telegram.
 type ReminderState struct {
 	LastAttempt   string            `json:"lastAttempt,omitempty"`
@@ -31,11 +32,13 @@ type reminderDecision struct {
 	Message string
 }
 
-func (a *Activities) ChooseEveningReminder(ctx context.Context, input ReminderInput, scheduledAt time.Time) (reminderDecision, error) {
-	today, due, err := a.eveningReminderTime(input, scheduledAt, time.Now())
-	if err != nil || !due {
-		return reminderDecision{}, err
-	}
+type ReminderInput struct {
+	ChatID int64
+	ZoneID string
+	State  ReminderState
+}
+
+func (a *Activities) chooseReminder(ctx context.Context, input ReminderInput, today time.Time) (reminderDecision, error) {
 	grid, err := a.Workout.Grid(ctx)
 	if err != nil {
 		return reminderDecision{}, err
@@ -45,14 +48,6 @@ func (a *Activities) ChooseEveningReminder(ctx context.Context, input ReminderIn
 		return reminderDecision{}, err
 	}
 	return chooseEveningReminder(today, input.State, grid, weights.Days), nil
-}
-
-func (a *Activities) DeliverEveningReminder(ctx context.Context, input ReminderInput, scheduledAt time.Time, message string) (bool, error) {
-	_, due, err := a.eveningReminderTime(input, scheduledAt, time.Now())
-	if err != nil || !due {
-		return false, err
-	}
-	return true, a.SendTelegramMessage(ctx, input.ChatID, message)
 }
 
 func (a *Activities) eveningReminderEnabled(chatID int64) bool {
@@ -126,6 +121,8 @@ func chooseEveningReminder(today time.Time, state ReminderState, grid workout.Gr
 			}
 		}
 		if lastDone != "" {
+			// A disabled or late delivery must leave the saved gaps untouched.
+			state.ExerciseDates = maps.Clone(state.ExerciseDates)
 			if state.ExerciseDates == nil {
 				state.ExerciseDates = make(map[string]string)
 			}

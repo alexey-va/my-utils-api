@@ -23,8 +23,6 @@ export MYUTILS_TELEGRAM_ENABLED="${MYUTILS_TELEGRAM_ENABLED:-true}"
 export OPENROUTER_PROXY_ENABLED=true
 export OPENROUTER_PROXY_HOST=91.197.0.191
 export OPENROUTER_PROXY_PORT=8888
-export MYUTILS_TEMPORAL_ENABLED=true
-export TEMPORAL_TARGET=temporal:7233
 
 export DOCKER_BUILDKIT=1
 export COMPOSE_DOCKER_CLI_BUILD=1
@@ -39,5 +37,4 @@ for port in 15432 16379; do
   fi
 done
 
-${COMPOSE} up -d temporal-postgresql temporal temporal-ui
 ${COMPOSE} up -d --build --force-recreate api

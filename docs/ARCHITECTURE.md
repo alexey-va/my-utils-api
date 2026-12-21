@@ -2,17 +2,17 @@
 
 ## Stack and process
 
-Go 1.26 · chi · pgx/PostgreSQL 16 · Redis 7 · Temporal Go SDK · OpenRouter ·
+Go 1.26 · chi · pgx/PostgreSQL 16 · Redis 7 · OpenRouter ·
 Telegram Bot API. Production runs one statically linked binary in Alpine.
 
 `cmd/my-utils-api/main.go` wires the process. The listener starts only after
-migrations, bootstrap admin, settings cache, JWT/Redis probes, Temporal worker
+migrations, bootstrap admin, settings cache, JWT/Redis probes, scheduled jobs
 and Telegram runner are ready. SIGTERM cancels workers and drains HTTP.
 
 ## Data
 
 - PostgreSQL: users, exercises, workout entries, health data, `app_settings`,
-  agent messages/facts/summaries/test sandboxes and WireGuard desired state.
+  agent memory, test sandboxes, Telegram inbox, scheduled jobs and WireGuard desired state.
 - Redis: JWT access-session records plus hashed, sliding refresh sessions and
   per-user revocation indexes.
 - Agent messages keep OpenAI-compatible assistant tool calls and tool results as
@@ -48,10 +48,10 @@ credential changes revoke the corresponding Redis records.
 
 ```text
 Telegram getUpdates
-  → serial per-chat runner
+  → PostgreSQL inbox keyed by update_id, then serial dispatch per chat
   → allowlist check
   → voice file download + OpenRouter STT (voice messages only)
-  → durable per-chat Temporal FIFO (when enabled) or locked direct turner
+  → shared turner with a per-chat lock
   → structured resolve_turn decision (read / write / clarify)
   → whole-plan schema, intent evidence and numeric validation
   → exact tool execution and persisted receipts
@@ -97,10 +97,14 @@ execution. Compaction keeps whole turns and excludes the newest one. Exact older
 attempts remain available through same-chat `get_conversation_history`, including
 compacted failures. Summary is background, never evidence of a mutation.
 
-`AgentTurnQueueWorkflow` receives durable signals using a stable per-chat ID,
-executes one activity at a time without automatic mutation retries, and carries
-pending signals across ContinueAsNew. Legacy one-shot workflows remain registered.
-The direct/test path uses the same turner with an in-process per-chat lock.
+The main bot persists updates before the next long poll can acknowledge them.
+A duplicate update ID cannot trigger a second turn. The runner restores pending
+messages on startup and isolates chats from one another. A turn that might
+already have performed a write must not run again after an interrupted request.
+The test console uses the same turner and an isolated sandbox.
+On shutdown, stop polling and taking jobs first. Allow started work to finish
+within the container's 30-second stop timeout. A completed or uncertain turn
+keeps only its deduplication marker and status for 48 hours.
 
 OpenRouter action names are snake_case end to end. The test console uses a
 persisted sandbox; unsupported operations fail closed instead of reaching real
@@ -122,27 +126,29 @@ with their audit event, while Telegram credential delivery persists an attempt
 before sending and records the outcome afterward. QR codes and `.conf` files
 are generated locally and sent with Telegram content protection.
 
-## Temporal
+## Scheduled jobs
 
-Task queue: `myutils-go-v1`.
+`internal/jobs` runs in the API process when the main Telegram bot is enabled.
+`scheduled_jobs` holds the due time, one-off notifications, weekly reports and
+per-chat reminder state in the main PostgreSQL database. A cancellation is
+scoped to the requesting chat and a pending one-off notification. The recurring
+report runs on Saturday at noon in the configured time zone. `time/tzdata`
+is embedded in the binary. The existing `temporal.*` setting names are
+preserved for compatibility with the admin API.
 
-| Workflow | ID pattern | Purpose |
-| --- | --- | --- |
-| Agent turn | `go-v1-agent-turn-{chatId}-{uuid}` | durable LLM/tool turn |
-| Evening reminder | `go-v1-evening-reminder-{chatId}` | daily check for gaps in workout or weight history when enabled |
-| Weekly health report | `go-v1-weekly-health-report-{chatId}` | Saturday PNG reports |
-| Notification | `go-v1-tg-notify-{chatId}-{uuid}` | delayed Telegram message |
-
-The Go bootstrap starts only these IDs and never inspects or mutates histories
-from the removed Kotlin task queue. `time/tzdata` is embedded so workflow time
-zones work in the small Alpine image.
+The worker locks a due row for preparation. It advances the recurring due date
+or consumes a one-off job immediately before attempting external delivery.
+Explicit rate limiting and connection failures before transmission permit a
+bounded retry. An ambiguous response must not trigger a replay. A hard crash
+between the commit and the send can therefore lose a notification. During a
+planned stop an in-flight report gets a short grace period for both images.
 
 The evening check looks at the last 90 days of the diary. It can nudge after a
 week without a recorded workout or weight measurement. An exercise is eligible
 after three weeks away when it appeared at least three times and other
 training is still current. Each chat gets at most one nudge in five days and
-none on Saturdays. The workflow carries the latest gap mentioned for each
-topic into its next run.
+none on Saturdays. The scheduler keeps the last gap mentioned for each
+topic across restarts and pauses.
 
 ## Runtime settings
 
@@ -172,8 +178,7 @@ go vet ./...
 ```
 
 Push to `main` starts Woodpecker and the server-side deploy script. The
-production overlay binds API/Temporal only on localhost; nginx owns public
-routing. The `docker-compose.jenkins.yml` name is historical.
+production script binds the API on localhost. Nginx owns public routing. The `docker-compose.jenkins.yml` name is historical.
 
 ## Optional model behavior checks
 

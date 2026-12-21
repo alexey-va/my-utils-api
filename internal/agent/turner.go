@@ -31,11 +31,11 @@ type MetricsRecorder interface {
 	RecordTool(string, string, string, time.Duration)
 }
 type TurnerConfig struct {
-	Model             func() string
-	MaxToolIterations func() int
-	RecentMessages    func() int
-	SystemPrompt      func() string
-	TemporalEnabled   bool
+	Model                func() string
+	MaxToolIterations    func() int
+	RecentMessages       func() int
+	SystemPrompt         func() string
+	NotificationsEnabled bool
 }
 type AgentTurner struct {
 	config       TurnerConfig
@@ -135,7 +135,7 @@ func (t *AgentTurner) Turn(ctx context.Context, chatID int64, content string, im
 	}
 	system := strings.TrimSpace(t.config.SystemPrompt()) + "\n\n" + interpreterProtocol + "\n\n" + snapshot
 	messages := append([]openrouter.Message{{Role: "system", Content: system}}, history...)
-	catalog := ToolDefinitions(t.config.TemporalEnabled)
+	catalog := ToolDefinitions(t.config.NotificationsEnabled)
 	protocolTool := decisionTool(catalog)
 	readOnly := false
 	finish := func(reply, resultOutcome string) (TurnResult, error) {

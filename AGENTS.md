@@ -1,6 +1,6 @@
 # AGENTS.md — my-utils-api
 
-Go 1.26 API with PostgreSQL, Redis, Temporal Go SDK, OpenRouter and Telegram.
+Go 1.26 API with PostgreSQL, Redis, OpenRouter and Telegram.
 Docker-first; the production runtime is one static binary on Alpine.
 
 This is an independent Git repository. Frontend changes belong in
@@ -18,7 +18,7 @@ internal/wireguard/     relay desired state and credential encryption
 internal/agent/         memory, tool loop, sandbox and compaction
 internal/openrouter/    OpenAI-compatible HTTP client
 internal/telegram/      Bot API, polling and file delivery
-internal/temporal/      workflows, activities and worker service
+internal/jobs/          PostgreSQL scheduler, reminders and weekly reports
 internal/report/        pure-Go PNG renderers
 internal/settings/      typed runtime properties backed by app_settings
 internal/observability/ Prometheus instrumentation
@@ -30,8 +30,8 @@ observability/          versioned Grafana/Loki/Promtail source
 
 | Task | Command |
 | --- | --- |
-| Full stack | `docker compose up -d --build` |
-| Rebuild API | `docker compose up -d --build api` |
+| Full stack | `docker compose -f docker-compose.yml -f docker-compose.bundled.yml up -d --build` |
+| Rebuild API | `docker compose -f docker-compose.yml -f docker-compose.bundled.yml up -d --build api` |
 | Infra only | `docker compose -f docker-compose.dev.yml up -d` |
 | Host API | `go run ./cmd/my-utils-api` |
 | Tests | `TEST_POSTGRES_URL=... go test ./...` |
@@ -49,14 +49,15 @@ needed by runtime startup and auth integration smoke, not by every unit test.
   `PUT /api/admin/settings/{key}` plus read-back. Flyway SQL is only for new
   settings/schema, and applied migration files are immutable.
 - Startup is fail-fast. Do not move HTTP listen before migrations, settings,
-  JWT, Redis, Temporal and Telegram warmers.
+  JWT, Redis, scheduler and Telegram warmers.
 - JWT sessions remain JJWT-compatible HMAC tokens plus Redis session IDs.
 - Workout and health routes remain public for this personal instance; admin
   routes require a ready `ADMIN`; WireGuard internal routes require agent token.
 - Unknown routes stay default-deny.
 - Test-console tools are sandbox-only and must never fall through to real data.
-- Temporal task queue is `myutils-go-v1`; never reuse or mutate Kotlin workflow
-  histories.
+- Keep Telegram updates durable before advancing the offset. Serialize turns
+  per chat and never replay an ambiguous mutating turn. Scheduled jobs and
+  reminders use the same PostgreSQL database. Preserve existing settings keys.
 - Preserve complete assistant tool-call + tool-result boundaries when selecting
   messages for compaction.
 - Versioned observability source is `observability/`, not the sibling local copy.

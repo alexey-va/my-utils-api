@@ -30,5 +30,4 @@ for port in 15432 16379; do
   fi
 done
 
-${COMPOSE} up -d temporal-postgresql temporal temporal-ui
 ${COMPOSE} up -d --build --force-recreate api

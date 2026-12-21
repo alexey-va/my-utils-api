@@ -28,9 +28,6 @@ func TestLoadUsesContractCompatibleDefaults(t *testing.T) {
 	if cfg.JWT.Expiration != 24*time.Hour {
 		t.Errorf("JWT expiration = %s, want 24h", cfg.JWT.Expiration)
 	}
-	if cfg.Temporal.TaskQueue != "myutils-go-v1" {
-		t.Errorf("Temporal task queue = %q, want myutils-go-v1", cfg.Temporal.TaskQueue)
-	}
 	if cfg.Session.RedisKeyPrefix != "myutils:session:" || cfg.Session.UserSessionsKeyPrefix != "myutils:user-sessions:" || cfg.Session.RefreshKeyPrefix != "myutils:refresh:" || cfg.Session.UserRefreshKeyPrefix != "myutils:user-refresh-sessions:" {
 		t.Errorf("session prefixes = %#v", cfg.Session)
 	}
@@ -59,8 +56,6 @@ func TestLoadReadsExistingEnvironmentNames(t *testing.T) {
 		"MYUTILS_REFRESH_SESSION_DAYS":    "45",
 		"MYUTILS_REFRESH_COOKIE_NAME":     "custom_refresh",
 		"MYUTILS_REFRESH_COOKIE_SECURE":   "true",
-		"MYUTILS_TEMPORAL_ENABLED":        "true",
-		"TEMPORAL_TARGET":                 "temporal:7233",
 		"TELEGRAM_ALLOWED_USER_IDS":       " 42, 1001,broken ",
 		"MYUTILS_CORS_ALLOWED_ORIGINS":    "https://utils.example.test,http://localhost:5173",
 		"MYUTILS_BOOTSTRAP_ADMIN_ENABLED": "false",
@@ -83,9 +78,6 @@ func TestLoadReadsExistingEnvironmentNames(t *testing.T) {
 	}
 	if cfg.Session.RefreshTTL != 45*24*time.Hour || cfg.Session.RefreshCookieName != "custom_refresh" || !cfg.Session.RefreshCookieSecure {
 		t.Errorf("refresh session config = %#v", cfg.Session)
-	}
-	if !cfg.Temporal.Enabled || cfg.Temporal.Target != "temporal:7233" {
-		t.Errorf("Temporal config = %#v", cfg.Temporal)
 	}
 	if len(cfg.Telegram.AllowedUserIDs) != 2 || cfg.Telegram.AllowedUserIDs[0] != 42 || cfg.Telegram.AllowedUserIDs[1] != 1001 {
 		t.Errorf("allowed user IDs = %#v", cfg.Telegram.AllowedUserIDs)
