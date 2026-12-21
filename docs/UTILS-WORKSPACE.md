@@ -67,11 +67,11 @@ The frontend dev server proxies `/api` to `http://localhost:8080`.
 
 ## Deployment
 
-Each repository owns its `.woodpecker.yml`. Push to `main` deploys only that
-repository:
+Each repository owns its GitHub Actions workflow. A push to `main` delivers
+that repository's verified image through S3:
 
-- frontend push rebuilds and deploys the SPA;
-- backend push rebuilds and deploys API/runtime services.
+- the frontend workflow delivers the SPA image;
+- the backend workflow delivers the API image.
 
 If a feature changes both sides, verify both locally before either production
 push. A successful push is not proof that the sibling repository was deployed.

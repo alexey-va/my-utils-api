@@ -25,6 +25,9 @@ RUN apk add --no-cache ca-certificates \
 
 COPY --from=build /out/my-utils-api /app/my-utils-api
 
+ARG GIT_COMMIT=unknown
+LABEL org.opencontainers.image.revision=$GIT_COMMIT
+
 USER myutils:myutils
 EXPOSE 8080
 

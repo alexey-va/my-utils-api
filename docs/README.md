@@ -19,7 +19,7 @@ configuration, or the documents above.
 
 When references disagree:
 
-1. current executable code, migrations, compose files, and `.woodpecker.yml`;
+1. current executable code, migrations, compose files, and `.github/workflows/`;
 2. repository `AGENTS.md`;
 3. project README and `ARCHITECTURE.md`;
 4. integration/reference documents;

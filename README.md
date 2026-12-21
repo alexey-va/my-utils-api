@@ -219,9 +219,13 @@ the login page.
 
 ## Deployment
 
-On a push to `main`, Woodpecker waits for GitHub Actions on the same commit
-before running `deploy-vds.sh` with a health check and rollback. `docker-compose.jenkins.yml`
-keeps a historical filename; Jenkins is not the active CI.
+GitHub Actions builds and verifies the Linux/amd64 production image. A push to
+`main` or a manual workflow run on `main` ships the verified image through S3.
+On Utils, `bash deploy-vds.sh <full-commit-sha>` expects the matching image
+`myutils-api-vds:<full-commit-sha>` to be loaded and reads the host runtime file
+at `/srv/my-utils-vds/runtime/api.env`. It checks the image revision and restores
+the previous container if the new container fails its startup or health check.
+`docker-compose.jenkins.yml` documents the production topology under its historical name.
 
 | File | Purpose |
 | --- | --- |

@@ -177,8 +177,10 @@ TEST_POSTGRES_URL='postgres://myutils:myutils@localhost:5432/myutils?sslmode=dis
 go vet ./...
 ```
 
-Push to `main` starts Woodpecker and the server-side deploy script. The
-production script binds the API on localhost. Nginx owns public routing. The `docker-compose.jenkins.yml` name is historical.
+GitHub Actions builds and smoke-tests the production image, then delivers it
+through S3 for pushes to `main` and manual runs on `main`. The deploy script
+starts the loaded image on `127.0.0.1:18080`. Nginx owns public routing. The
+`docker-compose.jenkins.yml` name is historical.
 
 ## Optional model behavior checks
 

@@ -81,17 +81,19 @@ CGO_ENABLED=0 go build -trimpath -buildvcs=false ./cmd/my-utils-api
 git diff --check
 ```
 
-Pushes and pull requests run the heavy verification gate in GitHub Actions.
-For a push to `main`, Woodpecker waits for that exact commit's successful
-GitHub Actions run, performs only the production Docker deployment, and then
-requires the API container to be healthy on that exact revision with
-`restart: unless-stopped`.
+GitHub Actions runs tests and vet, then builds and starts the Linux/amd64
+production image against its disposable PostgreSQL and Redis services. A push
+to `main` or a manual run on `main` releases that verified image through S3.
+On Utils, `bash deploy-vds.sh <full-commit-sha>` activates the preloaded
+`myutils-api-vds:<full-commit-sha>` image. It validates the image revision and
+requires a healthy container with `restart: unless-stopped`.
 Keep the local gate green before pushing. The owner authorizes routine delivery,
-monitoring updates and rollback within the requested work. If Woodpecker does
-not start, verify GitHub CI for the exact commit and rule out another deployment.
-Use the normal release script with health checks and rollback. Verify the active
-revision and affected routes. For RusCrafting network changes, follow the
-ruscrafting-networking skill, update the RCNet map and share current screenshots.
+monitoring updates and rollback within the requested work. For a retry, verify
+the GitHub Actions run for the exact commit and rule out another deployment.
+Use the verified release image and the normal release script with health checks
+and rollback. Verify the active revision and affected routes. For RusCrafting
+network changes, follow the ruscrafting-networking skill, update the RCNet map
+and share current screenshots.
 Record each migration failure immediately with its cause, check and recovery.
 Keep existing restrictions on secrets, access changes, user data and unrelated
 infrastructure. Do not request approval again for an already authorized step.

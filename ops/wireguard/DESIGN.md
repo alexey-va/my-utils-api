@@ -575,7 +575,7 @@ Relay client profiles используют `utils.alexeyav.ru:51820`, но DNS �
    sudo systemctl restart wg-quick@wg-utils
    ```
 
-7. проверить UDP handshake, web, SSH, Woodpecker webhooks, Prometheus targets,
+7. проверить UDP handshake, web, SSH, доставку из GitHub Actions, Prometheus targets,
    API proxy и оба route class;
 8. удалить старые allowlists/IP только после DNS cache grace period.
 
