@@ -506,11 +506,10 @@ func corsMiddleware(origins []string) func(http.Handler) http.Handler {
 	for _, origin := range origins {
 		allowed[origin] = struct{}{}
 	}
-	clientEventAllowed := make(map[string]struct{}, len(allowed)+2)
+	clientEventAllowed := make(map[string]struct{}, len(allowed)+1)
 	for origin := range allowed {
 		clientEventAllowed[origin] = struct{}{}
 	}
-	clientEventAllowed["https://route.alexeyav.ru"] = struct{}{}
 	clientEventAllowed["https://utils.alexeyav.ru"] = struct{}{}
 
 	return func(next http.Handler) http.Handler {

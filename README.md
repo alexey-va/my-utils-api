@@ -87,12 +87,12 @@ Stable REST paths are unchanged. The detailed access matrix is in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Unknown routes are default-deny:
 anonymous requests receive `401`, authenticated requests receive `404`/`405`.
 
-`POST /api/client-events` accepts privacy-minimized browser activity batches,
-returns `204` even for malformed input and logs only normalized fields. Raw form
-values, addresses and passwords are not persisted. Loki query:
+`POST /api/client-events` logs normalized browser activity for My Utils workouts.
+Batches must include `"clientApp": "my-utils"` to be logged. The endpoint returns
+`204` even for malformed input. To view workout events in Loki, use this query.
 
 ```logql
-{app="my-utils-api"} | json | event_type="client_event"
+{app="my-utils-api"} | json | event_type="client_event" | client_app="my-utils"
 ```
 
 ### Apple Health import

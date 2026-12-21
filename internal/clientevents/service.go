@@ -83,14 +83,10 @@ func Parse(body []byte) *Batch {
 	if json.Unmarshal(body, &request) != nil {
 		return nil
 	}
-	clientApp := "route-planner"
-	if request.ClientApp != nil && *request.ClientApp != "" {
-		if *request.ClientApp != "route-planner" && *request.ClientApp != "my-utils" {
-			return nil
-		}
-		clientApp = *request.ClientApp
+	if request.ClientApp == nil || *request.ClientApp != "my-utils" {
+		return nil
 	}
-	result := &Batch{ClientApp: clientApp, Events: []Event{}}
+	result := &Batch{ClientApp: *request.ClientApp, Events: []Event{}}
 	limit := min(len(request.Events), 25)
 	for _, raw := range request.Events[:limit] {
 		if event := sanitizeEvent(raw); event != nil {

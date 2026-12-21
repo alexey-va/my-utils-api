@@ -384,8 +384,12 @@ func TestCORSKeepsSeparateAPIAndClientEventPolicies(t *testing.T) {
 		wantOrigin                                                string
 	}{
 		{
-			name: "production route planner telemetry", method: http.MethodPost, path: "/api/client-events",
-			origin: "https://route.alexeyav.ru", wantStatus: http.StatusNoContent, wantOrigin: "https://route.alexeyav.ru",
+			name: "route origin denied for telemetry", method: http.MethodPost, path: "/api/client-events",
+			origin: "https://route.alexeyav.ru", wantStatus: http.StatusForbidden,
+		},
+		{
+			name: "workout telemetry origin allowed", method: http.MethodPost, path: "/api/client-events",
+			origin: "https://utils.alexeyav.ru", wantStatus: http.StatusNoContent, wantOrigin: "https://utils.alexeyav.ru",
 		},
 		{
 			name: "credentialed API preflight with custom header", method: http.MethodOptions, path: "/api/auth/me",

@@ -28,7 +28,7 @@ and Telegram runner are ready. SIGTERM cancels workers and drains HTTP.
 | `/api/health`, `/actuator/health`, `/actuator/prometheus` | public |
 | `/api/auth/login`, `/api/auth/register`, `/api/auth/refresh` | public; refresh uses an HttpOnly SameSite cookie |
 | `/api/workouts/**`, steps and body-weight endpoints | public personal-instance data |
-| `POST /api/client-events` | public, sanitized telemetry |
+| `POST /api/client-events` | public telemetry for My Utils workouts |
 | `POST /api/telegram/files` | public route plus constant-time upload-token check |
 | remaining `/api/auth/**` | JWT plus live Redis session |
 | `/api/admin/**` | ready `ADMIN` only |
@@ -158,8 +158,9 @@ must be changed through the admin API and read back.
 - `/actuator/prometheus` exposes Go runtime, process RSS, HTTP, agent, LLM and
   tool metrics.
 - Grafana source lives in `observability/`; dashboard UID remains stable.
-- `POST /api/client-events` strips query strings/control characters and ignores
-  unknown or invalid fields before structured logging.
+- `POST /api/client-events` requires `"clientApp": "my-utils"` for structured
+  logging. It strips query strings and control characters and ignores unknown
+  or invalid fields.
 
 ## Development and deployment
 
