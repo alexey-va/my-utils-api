@@ -121,7 +121,11 @@ fails.
 
 ## Failover and runtime health
 
-`my-utils-awg-failover.timer` runs every five seconds. Its status file contains
+`my-utils-awg-failover.timer` checks both exits every 15 seconds. In `AUTO`,
+seven consecutive failures switch traffic to a ready reserve. Four consecutive
+successes make an exit ready and allow the primary to take over again. The
+nominal windows are about 105 and 60 seconds. Probe duration and timer
+alignment affect the actual delay. The timer's status file contains
 only non-secret interface, handshake-age, latency, expected/observed egress,
 counter and selection data. The relay agent sends that snapshot plus a fresh
 policy-routing check to the API. `READY` additionally requires the private
@@ -150,9 +154,11 @@ status, and the selected exit. The probe is a real handshake plus public-egress
 check through each AWG interface; it does not pretend to include the user's
 last-mile connection to `wg-users`.
 
-A controlled failure test stops only `my-utils-awg-exit.service`. The route
-must stay unreachable for the first two failed probes, select `awg-exit-b` on
-the third, and return to the primary after it is started and passes two probes.
+For a controlled failure test in an approved window, confirm `AUTO` and a
+ready reserve, then stop only `my-utils-awg-exit.service`. With the primary
+interface absent, the route must stay unreachable for the first six failed
+probes, select `awg-exit-b` on the seventh, and return to the primary after
+it is started and passes four consecutive probes.
 At both stable selections verify egress from source `10.89.0.1` and from the
 API container's forced HTTP proxy. Never disable the unreachable fallback for
 testing.

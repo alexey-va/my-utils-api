@@ -714,29 +714,34 @@ func TestUtilsExitClientIdentityGeneratorProtectsPrivateKey(t *testing.T) {
 	}
 }
 
+const (
+	awgFailureThreshold  = 7
+	awgRecoveryThreshold = 4
+)
+
 func TestAWGFailoverDecisionUsesHysteresisAndFailClosed(t *testing.T) {
 	state := `{"active":"primary","counters":{}}`
-	for attempt := 1; attempt <= 3; attempt++ {
+	for attempt := 1; attempt <= awgFailureThreshold; attempt++ {
 		state = runFailoverDecision(t, state, false, true)
 		want := "primary"
-		if attempt == 3 {
+		if attempt == awgFailureThreshold {
 			want = "secondary"
 		}
 		if got := failoverActive(t, state); got != want {
 			t.Fatalf("active after primary failure %d = %q, want %q", attempt, got, want)
 		}
 	}
-	for attempt := 1; attempt <= 2; attempt++ {
+	for attempt := 1; attempt <= awgRecoveryThreshold; attempt++ {
 		state = runFailoverDecision(t, state, true, true)
 		want := "secondary"
-		if attempt == 2 {
+		if attempt == awgRecoveryThreshold {
 			want = "primary"
 		}
 		if got := failoverActive(t, state); got != want {
 			t.Fatalf("active after primary recovery %d = %q, want %q", attempt, got, want)
 		}
 	}
-	for attempt := 1; attempt <= 3; attempt++ {
+	for attempt := 1; attempt <= awgFailureThreshold; attempt++ {
 		state = runFailoverDecision(t, state, false, false)
 	}
 	if got := failoverActive(t, state); got != "" {
@@ -783,6 +788,8 @@ func TestAWGFailoverRunnerUsesEndToEndProbesAndAtomicPolicyRoute(t *testing.T) {
 		"Plan only; no host changes were made",
 		"AWG_PRIMARY_INTERFACE",
 		"AWG_SECONDARY_INTERFACE",
+		fmt.Sprintf("AWG_FAILURE_THRESHOLD=%d\n", awgFailureThreshold),
+		fmt.Sprintf("AWG_RECOVERY_THRESHOLD=%d\n", awgRecoveryThreshold),
 		"AWG_LATENCY_TARGET=1.1.1.1",
 		"AWG_PREFERENCE_FILE=/var/lib/my-utils-wireguard/exit-preference",
 		"chmod 600",
@@ -797,8 +804,8 @@ func TestAWGFailoverRunnerUsesEndToEndProbesAndAtomicPolicyRoute(t *testing.T) {
 	}
 
 	timer := readFile(t, "veesp-exit/my-utils-awg-failover.timer")
-	if !strings.Contains(timer, "OnUnitActiveSec=5s") || !strings.Contains(timer, "AccuracySec=1s") {
-		t.Fatal("AWG failover timer must evaluate health every five seconds")
+	if !strings.Contains(timer, "OnUnitActiveSec=15s\n") || !strings.Contains(timer, "AccuracySec=1s\n") {
+		t.Fatal("AWG failover timer must evaluate health every 15 seconds")
 	}
 	failoverUnit := readFile(t, "veesp-exit/my-utils-awg-failover.service")
 	for _, line := range strings.Split(failoverUnit, "\n") {
@@ -1108,8 +1115,8 @@ func runFailoverDecisionWithPreference(t *testing.T, state string, primaryHealth
 	command := exec.Command("python3", "veesp-exit/decide-failover.py",
 		"--state", stateFile,
 		"--probes", probesFile,
-		"--failure-threshold", "3",
-		"--recovery-threshold", "2",
+		"--failure-threshold", fmt.Sprint(awgFailureThreshold),
+		"--recovery-threshold", fmt.Sprint(awgRecoveryThreshold),
 		"--preference", preference,
 	)
 	output, err := command.CombinedOutput()
