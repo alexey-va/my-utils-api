@@ -9,6 +9,7 @@ route-probe.sh
 routing-reconcile.sh
 update-geo-routing.sh
 wireguard-agent.sh
+traffic-counters.py
 systemd/my-utils-api-proxy-routing.service
 systemd/my-utils-geo-routing-update.service
 systemd/my-utils-geo-routing-update.timer

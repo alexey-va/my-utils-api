@@ -55,8 +55,9 @@ jobs:
         run: go test ./... -count=1
       - name: Vet
         run: go vet ./...
-      - name: Test public-address VPN routing in isolated networks
+      - name: Test VPN accounting and public-address routing in isolated networks
         run: |
+          sudo unshare --net -- bash ops/wireguard/tests/traffic-netns.sh
           sudo unshare --net -- bash ops/wireguard/tests/public-hairpin-netns.sh
           sudo unshare --net -- python3 ops/wireguard/tests/public-hairpin-faults.py
       - name: Build and verify the production image

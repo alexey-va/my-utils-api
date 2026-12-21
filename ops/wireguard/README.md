@@ -208,12 +208,30 @@ business country.
 
 ## Traffic and route quality metrics
 
-The relay agent records interval byte counters per peer in two route groups:
+The relay agent reports cumulative byte counters per peer in two route groups:
 validated RU destination prefixes routed directly through `eth0`, and all
 other destinations routed through the managed `awg-exit+` pool. Download
 classification uses the actual return interface. These are forwarded IP bytes, so their sum can differ
 slightly from WireGuard's encrypted interface counters because tunnel overhead
 is not included.
+
+The API computes deltas, including a counter decrease after reset. The relay
+takes a single `iptables-save -c -t mangle` snapshot. Its private accounting
+chain stays intact across successful and failed heartbeats. Only changed
+peers are reconciled in one `iptables-restore --noflush --counters` transaction.
+The first upgrade replaces IP-only labels once, starting at zero because
+the old labels cannot prove ownership. Switch directly after a successful
+old heartbeat to minimize the transition gap. Counters then carry over only
+for the same public key fingerprint on the same address. The agent
+refuses to rewrite unknown entries. Keep the helper and the agent together
+when installing or rolling back. The normal host paths are
+`/usr/local/libexec/my-utils-wireguard-traffic` and
+`/usr/local/libexec/my-utils-wireguard-agent`. Install the helper first.
+After rollout verify two unchanged cycles without a reconciliation message,
+fresh heartbeats, unchanged failover selection and increasing kernel counters.
+The optional `WIREGUARD_AGENT_SYNC_ONLY=1` mode skips the heartbeat.
+Run `sudo unshare --net -- bash ops/wireguard/tests/traffic-netns.sh` for
+a disposable Linux integration check.
 
 The systemd timer reports counters every 15 seconds. This keeps live rates
 useful without running a permanent daemon. The administrator page polls one

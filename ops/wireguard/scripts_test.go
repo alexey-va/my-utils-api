@@ -141,6 +141,22 @@ printf '%s\n' 'rtt min/avg/max/mdev = 2.000/2.500/3.000/0.100 ms'
 	}
 }
 
+func TestCumulativeRouteCounters(t *testing.T) {
+	output, err := run(t, "", "python3", "-B", "tests/traffic-counters.py")
+	if err != nil {
+		t.Fatalf("traffic counters: %v\n%s", err, output)
+	}
+	for _, path := range []string{"install-relay.sh", "ansible/stage-files.txt"} {
+		if !strings.Contains(readFile(t, path), "traffic-counters.py") {
+			t.Fatalf("missing traffic helper in %s", path)
+		}
+	}
+	script := readFile(t, "wireguard-agent.sh")
+	if !strings.Contains(script, "my-utils-wireguard-traffic") || strings.Contains(script, "iptables -t mangle -F") || strings.Contains(script, "traffic_rule_bytes") {
+		t.Fatal("cumulative accounting must not reset or reread per peer")
+	}
+}
+
 func TestAmneziaIngressAgent(t *testing.T) {
 	output, err := run(t, "", "python3", "-B", "tests/amnezia-ingress-agent.py")
 	if err != nil {

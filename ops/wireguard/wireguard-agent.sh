@@ -76,7 +76,7 @@ if [[ "$WIREGUARD_PUBLIC_ENDPOINT" == *$'\n'* || "$WIREGUARD_PUBLIC_ENDPOINT" ==
   echo "WIREGUARD_PUBLIC_ENDPOINT is invalid" >&2
   exit 1
 fi
-for command in awg awk curl date dig grep ip iptables jq mktemp nft ping sed sort systemctl wg; do
+for command in awg awk curl date dig grep ip iptables iptables-save iptables-restore jq mktemp nft ping python3 systemctl wg; do
   command -v "$command" >/dev/null || {
     echo "Required command is missing: $command" >&2
     exit 1
@@ -86,12 +86,10 @@ if [[ ! -d "/sys/class/net/$WIREGUARD_INTERFACE" ]]; then
   echo "WireGuard interface is not active: $WIREGUARD_INTERFACE" >&2
   exit 1
 fi
-for interface in "$WIREGUARD_DIRECT_INTERFACE"; do
-  if [[ ! -d "/sys/class/net/$interface" ]]; then
-    echo "WireGuard route interface is not active: $interface" >&2
-    exit 1
-  fi
-done
+if [[ ! -d "/sys/class/net/$WIREGUARD_DIRECT_INTERFACE" ]]; then
+  echo "WireGuard route interface is not active: $WIREGUARD_DIRECT_INTERFACE" >&2
+  exit 1
+fi
 
 valid_ipv4() {
   local value=$1 a b c d
@@ -101,42 +99,12 @@ valid_ipv4() {
   done
 }
 
-traffic_rule_bytes() {
-  local marker="myutils:$1:$2" rules
-  if ! rules="$(iptables -t mangle -L "$WIREGUARD_TRAFFIC_CHAIN" -vnx 2>/dev/null)"; then
-    printf '0\n'
-    return
-  fi
-  awk -v marker="$marker" '
-      index($0, marker) { print $2; found=1; exit }
-      END { if (!found) print 0 }
-    ' <<<"$rules"
-}
-
-configure_traffic_counters() {
-  local peer_ip
-  iptables -t mangle -N "$WIREGUARD_TRAFFIC_CHAIN" 2>/dev/null || true
-  iptables -t mangle -C FORWARD -j "$WIREGUARD_TRAFFIC_CHAIN" 2>/dev/null ||
-    iptables -t mangle -I FORWARD 1 -j "$WIREGUARD_TRAFFIC_CHAIN"
-  iptables -t mangle -F "$WIREGUARD_TRAFFIC_CHAIN"
-  while IFS= read -r peer_ip; do
-    iptables -t mangle -A "$WIREGUARD_TRAFFIC_CHAIN" \
-      -i "$WIREGUARD_INTERFACE" -s "$peer_ip" \
-      -m mark --mark "$WIREGUARD_ROUTING_MARK/0xffffffff" \
-      -m comment --comment "myutils:$peer_ip:ru-upload" -j RETURN
-    iptables -t mangle -A "$WIREGUARD_TRAFFIC_CHAIN" \
-      -i "$WIREGUARD_INTERFACE" -s "$peer_ip" \
-      -m comment --comment "myutils:$peer_ip:non-ru-upload" -j RETURN
-    iptables -t mangle -A "$WIREGUARD_TRAFFIC_CHAIN" \
-      -i "$WIREGUARD_DIRECT_INTERFACE" -o "$WIREGUARD_INTERFACE" -d "$peer_ip" \
-      -m comment --comment "myutils:$peer_ip:ru-download" -j RETURN
-    iptables -t mangle -A "$WIREGUARD_TRAFFIC_CHAIN" \
-      -i "$WIREGUARD_AWG_INTERFACE_PATTERN" -o "$WIREGUARD_INTERFACE" -d "$peer_ip" \
-      -m comment --comment "myutils:$peer_ip:non-ru-download" -j RETURN
-  done < <(jq -r '.peers[].allowedIp | sub("/32$"; "")' "$desired_json")
-}
-
-tmp_dir="$(mktemp -d /run/my-utils-wireguard-agent.XXXXXX)"
+# The relay's cutover unit can use a dedicated root-only path for syncconf.
+tmp_root=/run
+if [[ -d /etc/wireguard/myutils-agent-tmp ]]; then
+  tmp_root=/etc/wireguard/myutils-agent-tmp
+fi
+tmp_dir="$(mktemp -d "$tmp_root/my-utils-wireguard-agent.XXXXXX")"
 cleanup() {
   rm -rf -- "$tmp_dir"
 }
@@ -186,14 +154,29 @@ unset private_key
 
 wg syncconf "$WIREGUARD_INTERFACE" "$sync_conf"
 
-preference_dir="$(dirname -- "$WIREGUARD_EXIT_PREFERENCE_FILE")"
-install -d -m 700 "$preference_dir"
-preference_tmp="$(mktemp "$preference_dir/.exit-preference.XXXXXX")"
-jq -r '.exitPreference' "$desired_json" >"$preference_tmp"
-chmod 644 "$preference_tmp"
-mv -f -- "$preference_tmp" "$WIREGUARD_EXIT_PREFERENCE_FILE"
-if systemctl is-active --quiet my-utils-awg-failover.timer; then
-  systemctl start my-utils-awg-failover.service
+# The API computes deltas from cumulative counters. Never zero them on POST.
+route_counters_json="$tmp_dir/route-counters.json"
+python3 -B /usr/local/libexec/my-utils-wireguard-traffic \
+  "$desired_json" "$WIREGUARD_TRAFFIC_CHAIN" \
+  "$WIREGUARD_INTERFACE" "$WIREGUARD_DIRECT_INTERFACE" \
+  "$WIREGUARD_AWG_INTERFACE_PATTERN" "$WIREGUARD_ROUTING_MARK" >"$route_counters_json"
+
+preference="$(jq -r '.exitPreference' "$desired_json")"
+if [[ ! -r "$WIREGUARD_EXIT_PREFERENCE_FILE" || "$(<"$WIREGUARD_EXIT_PREFERENCE_FILE")" != "$preference" ]]; then
+  preference_dir="$(dirname -- "$WIREGUARD_EXIT_PREFERENCE_FILE")"
+  install -d -m 700 "$preference_dir"
+  preference_tmp="$(mktemp "$preference_dir/.exit-preference.XXXXXX")"
+  printf '%s\n' "$preference" >"$preference_tmp"
+  chmod 644 "$preference_tmp"
+  mv -f -- "$preference_tmp" "$WIREGUARD_EXIT_PREFERENCE_FILE"
+  if systemctl is-active --quiet my-utils-awg-failover.timer; then
+    systemctl start my-utils-awg-failover.service
+  fi
+fi
+
+if [[ "${WIREGUARD_AGENT_SYNC_ONLY:-0}" == 1 ]]; then
+  jq -r '"WireGuard sync-only: revision=\(.revision) peers=\(.peers|length)"' "$desired_json"
+  exit 0
 fi
 
 counters_json="$tmp_dir/counters.json"
@@ -209,27 +192,6 @@ wg show "$WIREGUARD_INTERFACE" dump |
       transmitBytes: (.[6] | tonumber)
     }
   ]' >"$counters_json"
-
-route_counters_json="$tmp_dir/route-counters.json"
-while IFS=$'\t' read -r public_key allowed_ip; do
-  peer_ip="${allowed_ip%/32}"
-  jq -n \
-    --arg publicKey "$public_key" \
-    --argjson ruDownloadBytes "$(traffic_rule_bytes "$peer_ip" ru-download)" \
-    --argjson ruUploadBytes "$(traffic_rule_bytes "$peer_ip" ru-upload)" \
-    --argjson nonRuDownloadBytes "$(traffic_rule_bytes "$peer_ip" non-ru-download)" \
-    --argjson nonRuUploadBytes "$(traffic_rule_bytes "$peer_ip" non-ru-upload)" \
-    '{
-      key: $publicKey,
-      value: {
-        ruDownloadBytes: $ruDownloadBytes,
-        ruUploadBytes: $ruUploadBytes,
-        nonRuDownloadBytes: $nonRuDownloadBytes,
-        nonRuUploadBytes: $nonRuUploadBytes
-      }
-    }'
-done < <(jq -r '.peers[] | [.publicKey, .allowedIp] | @tsv' "$desired_json") |
-  jq -s 'from_entries' >"$route_counters_json"
 
 jq --slurpfile routeCounters "$route_counters_json" '
   map(. + {
@@ -357,7 +319,3 @@ curl --config "$curl_config" \
   --data-binary "@$heartbeat_json" \
   --output /dev/null \
   "${WIREGUARD_API_BASE_URL%/}/api/internal/wireguard/relays/${WIREGUARD_RELAY_ID}/heartbeat"
-
-# Reset interval counters only after the heartbeat is accepted; failed uploads
-# keep accumulating bytes for the next run instead of losing observations.
-configure_traffic_counters

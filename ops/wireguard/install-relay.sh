@@ -117,7 +117,7 @@ fi
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y wireguard-tools jq curl iptables
+apt-get install -y wireguard-tools jq curl iptables python3
 install -d -m 700 /etc/wireguard /etc/my-utils
 install -d -m 755 /usr/local/libexec
 
@@ -211,6 +211,7 @@ EOF
 
 install -m 755 -o root -g root "$(dirname "$0")/route-probe.sh" /usr/local/libexec/my-utils-wireguard-route-probe
 install -m 755 -o root -g root "$(dirname "$0")/routing-reconcile.sh" /usr/local/libexec/my-utils-wireguard-routing-reconcile
+install -m 755 -o root -g root "$(dirname "$0")/traffic-counters.py" /usr/local/libexec/my-utils-wireguard-traffic
 install -m 755 -o root -g root "$(dirname "$0")/wireguard-agent.sh" /usr/local/libexec/my-utils-wireguard-agent
 install -m 644 -o root -g root "$(dirname "$0")/systemd/my-utils-wireguard-agent.service" /etc/systemd/system/
 install -m 644 -o root -g root "$(dirname "$0")/systemd/my-utils-wireguard-agent.timer" /etc/systemd/system/
