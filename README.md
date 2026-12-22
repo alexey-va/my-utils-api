@@ -93,6 +93,25 @@ Batches must include `"clientApp": "my-utils"` to be logged. The endpoint return
 {app="my-utils-api"} | json | event_type="client_event" | client_app="my-utils"
 ```
 
+### Monitoring retention on Utils
+
+Loki retains logs for 168 hours using its TSDB Compactor. Keep its working
+directory `/tmp/loki/compactor` on the persistent Loki data mount. Prometheus
+retains seven days using `storage.tsdb.retention.time`. Both expire whole
+chunks or blocks, so a chunk or block that overlaps the cutoff stays until
+it expires in full.
+
+On `utils-vds`, the standalone `loki-vds` and `prometheus-vds` containers
+read their configuration and data under `/srv/monitoring-vds`. Apply
+retention changes to the existing host files and preserve their other
+settings. Restart the affected containers after replacing the bind-mounted
+files. The API image delivery and legacy Compose sync are separate from
+these containers.
+
+Check Loki's `/config` and its last successful retention run, and verify
+`prometheus_tsdb_retention_limit_seconds 604800` on Prometheus. Query the
+same fresh and expired time windows before and after the background cleanup.
+
 ### Apple Health import
 
 The iOS Shortcut imports daily steps through `POST /api/health/steps` and body
