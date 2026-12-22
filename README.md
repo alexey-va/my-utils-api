@@ -242,10 +242,16 @@ private keys with AES-256-GCM. The host agent uses a relay-scoped hashed token
 on `/api/internal/wireguard/relays/{id}/**`. Operational scripts and the safe
 installation procedure live in [ops/wireguard/README.md](ops/wireguard/README.md).
 Every heartbeat converts cumulative WireGuard and routing counters into interval
-deltas, persists the current download/upload rate, and retains traffic samples
-for period summaries. `GET .../peers?range=HOUR|DAY|WEEK|MONTH` returns the
-persisted rates and per-peer traffic for the selected period; the peer metrics
-endpoint returns the same period summary together with chart buckets.
+deltas and persists the current download/upload rate. Traffic history stores
+the sum of nonzero deltas per peer per UTC minute. After two hours, completed
+15-minute intervals are rolled up to one row per peer. Heartbeats trigger
+incremental cleanup of traffic older than 31 days.
+`GET .../peers?range=HOUR|DAY|WEEK|MONTH` returns the persisted rates and per-peer
+traffic for the selected period. The peer metrics endpoint returns the same
+period summary together with chart buckets. All three traffic responses set
+`from` to the start of the first overlapping UTC interval. This extends
+`HOUR` by less than a minute and longer ranges by less than 15 minutes.
+Traffic points are evenly spaced and `to` remains the request time.
 `GET .../relays/{id}/snapshot?range=HOUR|DAY|WEEK|MONTH` is the dashboard read
 model: one request returns the relay, every peer, all compact traffic previews,
 and persisted healthcheck history for both AWG exits. Exit samples are recorded

@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"math"
 	"net"
 	"net/http"
@@ -34,19 +33,20 @@ const defaultPeerCategory = "Пользовательские"
 var defaultPeerCategories = []string{defaultPeerCategory, "Служебные"}
 
 type Service struct {
-	pool                 *pgxpool.Pool
-	cipher               *CredentialsCipher
-	clock                func() time.Time
-	retentionMu          sync.Mutex
-	lastRetentionCleanup map[string]time.Time
+	pool                  *pgxpool.Pool
+	cipher                *CredentialsCipher
+	clock                 func() time.Time
+	retentionMu           sync.Mutex
+	lastPeerMetricCleanup time.Time
+	lastExitHealthCleanup map[string]time.Time
 }
 
 func NewService(pool *pgxpool.Pool, cipher *CredentialsCipher) *Service {
 	return &Service{
-		pool:                 pool,
-		cipher:               cipher,
-		clock:                time.Now,
-		lastRetentionCleanup: make(map[string]time.Time),
+		pool:                  pool,
+		cipher:                cipher,
+		clock:                 time.Now,
+		lastExitHealthCleanup: make(map[string]time.Time),
 	}
 }
 
@@ -459,7 +459,7 @@ func (s *Service) ListPeers(ctx context.Context, relayID, rangeName string) ([]P
 	if _, err := s.relay(ctx, relayID); err != nil {
 		return nil, err
 	}
-	rangeName, from, to, _, err := metricRange(rangeName, s.now())
+	rangeName, from, to, bucket, err := metricRange(rangeName, s.now())
 	if err != nil {
 		return nil, err
 	}
@@ -479,6 +479,7 @@ func (s *Service) ListPeers(ctx context.Context, relayID, rangeName string) ([]P
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	from = peerMetricReadStart(from, bucket)
 	totals, err := s.peerTrafficTotals(ctx, relayID, from, to)
 	if err != nil {
 		return nil, err
@@ -1048,7 +1049,7 @@ func (s *Service) Heartbeat(ctx context.Context, relayID string, body Heartbeat)
 		if _, err := tx.Exec(ctx, `UPDATE wireguard_peers SET raw_receive_bytes=$2,raw_transmit_bytes=$3,total_receive_bytes=$4,total_transmit_bytes=$5,current_download_bytes_per_second=$6,current_upload_bytes_per_second=$7,raw_ru_download_bytes=$8,raw_ru_upload_bytes=$9,raw_non_ru_download_bytes=$10,raw_non_ru_upload_bytes=$11,latest_handshake_at=$12,metrics_updated_at=$13,updated_at=$13 WHERE id=$1::uuid`, peer.ID, counter.ReceiveBytes, counter.TransmitBytes, peer.TotalReceiveBytes, peer.TotalTransmitBytes, downloadRate, uploadRate, rawTraffic.RUDownloadBytes, rawTraffic.RUUploadBytes, rawTraffic.NonRUDownloadBytes, rawTraffic.NonRUUploadBytes, handshake, now); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO wireguard_peer_metric_samples(id,peer_id,recorded_at,download_bytes,upload_bytes,ru_download_bytes,ru_upload_bytes,non_ru_download_bytes,non_ru_upload_bytes,latest_handshake_at) VALUES(gen_random_uuid(),$1::uuid,$2,$3,$4,$5,$6,$7,$8,$9)`, peer.ID, now, transmitDelta, receiveDelta, trafficDelta.RUDownloadBytes, trafficDelta.RUUploadBytes, trafficDelta.NonRUDownloadBytes, trafficDelta.NonRUUploadBytes, handshake); err != nil {
+		if err := recordPeerMetric(ctx, tx, peer.ID, now, transmitDelta, receiveDelta, trafficDelta, handshake); err != nil {
 			return err
 		}
 	}
@@ -1062,33 +1063,6 @@ func (s *Service) Heartbeat(ctx context.Context, relayID string, body Heartbeat)
 	// times out and its transaction rolls back.
 	s.runRetentionCleanup(ctx, relayID, now)
 	return nil
-}
-
-const (
-	retentionCleanupInterval = time.Hour
-	retentionCleanupTimeout  = 15 * time.Second
-)
-
-func (s *Service) runRetentionCleanup(ctx context.Context, relayID string, now time.Time) {
-	s.retentionMu.Lock()
-	lastCleanup := s.lastRetentionCleanup[relayID]
-	if !lastCleanup.IsZero() && now.Sub(lastCleanup) < retentionCleanupInterval {
-		s.retentionMu.Unlock()
-		return
-	}
-	s.lastRetentionCleanup[relayID] = now
-	s.retentionMu.Unlock()
-
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), retentionCleanupTimeout)
-	defer cancel()
-	cutoff := now.Add(-31 * 24 * time.Hour)
-	if _, err := s.pool.Exec(cleanupCtx, `DELETE FROM wireguard_peer_metric_samples WHERE recorded_at<$1`, cutoff); err != nil {
-		slog.Warn("WireGuard peer metric retention cleanup failed", "relay_id", relayID, "error", err)
-		return
-	}
-	if _, err := s.pool.Exec(cleanupCtx, `DELETE FROM wireguard_exit_health_samples WHERE relay_id=$1::uuid AND recorded_at<$2`, relayID, cutoff); err != nil {
-		slog.Warn("WireGuard exit health retention cleanup failed", "relay_id", relayID, "error", err)
-	}
 }
 
 func peerMutationError(err error) error {
@@ -1110,6 +1084,7 @@ func (s *Service) Metrics(ctx context.Context, relayID, peerID, rangeName string
 	if err != nil {
 		return Metrics{}, err
 	}
+	from = peerMetricReadStart(from, bucket)
 	rows, err := s.pool.Query(ctx, `SELECT recorded_at,download_bytes,upload_bytes,ru_download_bytes,ru_upload_bytes,non_ru_download_bytes,non_ru_upload_bytes FROM wireguard_peer_metric_samples WHERE peer_id=$1::uuid AND recorded_at>=$2 AND recorded_at<$3 ORDER BY recorded_at`, peerID, from, to)
 	if err != nil {
 		return Metrics{}, err
@@ -1122,7 +1097,7 @@ func (s *Service) Metrics(ctx context.Context, relayID, peerID, rangeName string
 		if err := rows.Scan(&at, &d, &u, &rd, &ru, &nd, &nu); err != nil {
 			return Metrics{}, err
 		}
-		index := at.Sub(from).Milliseconds() / bucket.Milliseconds()
+		index := int64(at.Sub(from) / bucket)
 		p := points[index]
 		p.BucketStart = from.Add(time.Duration(index) * bucket)
 		p.DownloadBytes += d
@@ -1193,14 +1168,15 @@ func (s *Service) Snapshot(ctx context.Context, relayID, rangeName string) (Snap
 	}
 	peerRows.Close()
 
+	trafficFrom := peerMetricReadStart(from, bucket)
 	metricsByPeer := make(map[string]Metrics, len(peers))
 	pointsByPeer := make(map[string]map[int64]MetricPoint, len(peers))
 	for _, peer := range peers {
-		metricsByPeer[peer.ID] = Metrics{PeerID: peer.ID, Range: rangeName, From: from, To: to, Points: []MetricPoint{}}
+		metricsByPeer[peer.ID] = Metrics{PeerID: peer.ID, Range: rangeName, From: trafficFrom, To: to, Points: []MetricPoint{}}
 		pointsByPeer[peer.ID] = map[int64]MetricPoint{}
 	}
 
-	metricRows, err := tx.Query(ctx, `SELECT p.id::text,m.recorded_at,m.download_bytes,m.upload_bytes,m.ru_download_bytes,m.ru_upload_bytes,m.non_ru_download_bytes,m.non_ru_upload_bytes FROM wireguard_peer_metric_samples m JOIN wireguard_peers p ON p.id=m.peer_id WHERE p.relay_id=$1::uuid AND m.recorded_at>=$2 AND m.recorded_at<$3 ORDER BY p.id,m.recorded_at`, relayID, from, to)
+	metricRows, err := tx.Query(ctx, `SELECT p.id::text,m.recorded_at,m.download_bytes,m.upload_bytes,m.ru_download_bytes,m.ru_upload_bytes,m.non_ru_download_bytes,m.non_ru_upload_bytes FROM wireguard_peer_metric_samples m JOIN wireguard_peers p ON p.id=m.peer_id WHERE p.relay_id=$1::uuid AND m.recorded_at>=$2 AND m.recorded_at<$3 ORDER BY p.id,m.recorded_at`, relayID, trafficFrom, to)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -1217,9 +1193,9 @@ func (s *Service) Snapshot(ctx context.Context, relayID, rangeName string) (Snap
 			metricRows.Close()
 			return Snapshot{}, fmt.Errorf("WireGuard snapshot metric references peer %s outside the snapshot", peerID)
 		}
-		index := at.Sub(from).Milliseconds() / bucket.Milliseconds()
+		index := int64(at.Sub(trafficFrom) / bucket)
 		point := peerPoints[index]
-		point.BucketStart = from.Add(time.Duration(index) * bucket)
+		point.BucketStart = trafficFrom.Add(time.Duration(index) * bucket)
 		point.DownloadBytes += download
 		point.UploadBytes += upload
 		point.RUDownloadBytes += ruDownload
@@ -1253,7 +1229,7 @@ func (s *Service) Snapshot(ctx context.Context, relayID, rangeName string) (Snap
 			metrics.Summary.NonRUUploadBytes += point.NonRUUploadBytes
 		}
 		metricsByPeer[peerID] = metrics
-		peers[peerIndex].Traffic = PeriodTraffic{TrafficTotals: metrics.Summary, Range: rangeName, From: from, To: to}
+		peers[peerIndex].Traffic = PeriodTraffic{TrafficTotals: metrics.Summary, Range: rangeName, From: trafficFrom, To: to}
 	}
 
 	exitHistory, err := exitHealthHistory(ctx, tx, relayID, rangeName, from, to, bucket)
