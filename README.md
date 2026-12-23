@@ -167,6 +167,15 @@ OpenRouter, the workout agent, or free-text tool selection.
   manage only their own tunnels, download a `.conf` or QR code, and view 30-day traffic totals.
   The bot uses names such as `username_1_wg` and `username_1_awg` for newly
   issued tunnels and `.conf` files, within the Android tunnel name length limit.
+- Under “Заявки и пользователи” → “Все пользователи”, an admin can toggle
+  “Разрешить Premium” for an approved account, including their own. The default
+  is off. Only allowed users see the two extra protocol choices. All profiles
+  share the existing account limit. The premium host must have exactly one
+  initialized WireGuard relay and at most one matching AmneziaWG relay.
+- Removing permission blocks new Premium profiles, downloads and key rotation.
+  Installed tunnels keep working. Block the account to disable all its peers.
+  Pre-existing profiles retain their original access and use the neutral alias
+  for both QR and file delivery. Configure both hostnames together without ports.
 - Configured admins are notified after another user creates or deletes a tunnel.
 - The default limit is one tunnel. An admin can set 1, 2, 3 or 5 from the bot;
   the database contract permits up to 10.
@@ -192,7 +201,9 @@ set these deployment secrets/values and restart through the normal pipeline:
 | `MYUTILS_VPN_TELEGRAM_POLLING_ENABLED` | Enable its inbound long polling |
 | `VPN_TELEGRAM_BOT_TOKEN` | Separate BotFather token; must differ from the workout bot token |
 | `VPN_TELEGRAM_ADMIN_USER_IDS` | Comma-separated Telegram IDs allowed to approve and manage users |
-| `VPN_TELEGRAM_RELAY_ID` | Existing WireGuard relay used for self-service peers |
+| `VPN_TELEGRAM_RELAY_ID` | Default WireGuard relay for self-service peers |
+| `VPN_TELEGRAM_PREMIUM_HOST` | Optional host for restricted WireGuard and AmneziaWG issuance |
+| `VPN_TELEGRAM_LEGACY_HOST` | Neutral DNS alias of the same host for profiles created before tiering |
 
 Do not commit or paste the token into configuration files. Startup fails closed
 when the bot is enabled without a token, admin IDs or relay ID. After enabling,

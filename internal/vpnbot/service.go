@@ -50,8 +50,9 @@ type Repository interface {
 	ListUsers(context.Context, int) ([]User, error)
 	SetStatusIf(context.Context, int64, int64, Status, int64, Status) (User, error)
 	SetPeerLimitIf(context.Context, int64, int64, int64, int) (User, error)
+	SetPremiumIf(context.Context, int64, int64, int64, bool) (User, error)
 	OwnedPeers(context.Context, int64) ([]PeerOwnership, error)
-	AddOwnership(context.Context, int64, string, string, bool) error
+	AddOwnership(context.Context, int64, string, string, bool, bool) error
 	Ownership(context.Context, int64, string) (PeerOwnership, error)
 	BeginApprovedDelivery(context.Context, int64, string, string) (PeerOwnership, string, error)
 	CompleteEvent(context.Context, string, string, map[string]any) error
@@ -59,6 +60,8 @@ type Repository interface {
 
 type Config struct {
 	RelayID      string
+	PremiumHost  string
+	LegacyHost   string
 	AdminUserIDs []int64
 }
 
@@ -74,12 +77,14 @@ type Service struct {
 	newUserPreviews         map[int64]int64
 	renameMu                sync.Mutex
 	pendingRenames          map[int64]pendingRename
+	issuanceLocks           [128]sync.Mutex
 }
 
 type pendingRename struct {
 	PeerID    string
 	RelayID   string
 	Protocol  string
+	Premium   bool
 	MessageID int
 }
 
@@ -245,7 +250,17 @@ func (s *Service) previewAdmin(userID int64) (int64, bool) {
 	return 0, false
 }
 
+// The single Telegram runner orders each chat, but the admin acts from a
+// different chat. Finish a key rotation and its two sends before revoking
+// access. Bounded stripes avoid retaining a mutex per visitor.
+func (s *Service) issuanceLock(id int64) *sync.Mutex {
+	return &s.issuanceLocks[id%int64(len(s.issuanceLocks))]
+}
+
 func (s *Service) dispatchUser(ctx context.Context, message telegram.InboundMessage, text string) error {
+	lock := s.issuanceLock(message.UserID)
+	lock.Lock()
+	defer lock.Unlock()
 	identity := identityFrom(message)
 	user, err := s.store.User(ctx, message.UserID)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -397,7 +412,7 @@ func (s *Service) sendTunnelList(ctx context.Context, user User) error {
 	rows := make([]string, 0, len(owned)+1)
 	for _, ownership := range owned {
 		if peer, ok := peers[ownership.PeerID]; ok {
-			rows = append(rows, fmt.Sprintf("%s · %s:vpn:peer:%s", buttonText(peer.Name), protocolLabel(ownership.Protocol), peer.ID))
+			rows = append(rows, fmt.Sprintf("%s · %s:vpn:peer:%s", buttonText(peer.Name), profileLabel(ownership.Protocol, ownership.Premium && user.PremiumAllowed), peer.ID))
 		}
 	}
 	rows = append(rows, "Главное меню:vpn:home")
@@ -419,7 +434,27 @@ func (s *Service) createTunnel(ctx context.Context, user User, callback string) 
 		return err
 	}
 	options, ambiguous := tunnelRelays(relays, s.config.RelayID)
-	if callback == "vpn:create" && len(options) == 1 && !ambiguous {
+	// Never treat a misconfigured primary as a public option.
+	if len(options) > 0 && s.isPremium(options[0]) {
+		options = nil
+	}
+	if user.PremiumAllowed && s.config.PremiumHost != "" {
+		var id string
+		for _, r := range relays {
+			if r.Protocol == wireguard.ProtocolWireGuard && s.isPremium(r) && relayInitialized(r) {
+				if id != "" {
+					id = ""
+					break
+				}
+				id = r.ID
+			}
+		}
+		if id != "" {
+			extra, _ := tunnelRelays(relays, id)
+			options = append(options, extra...)
+		}
+	}
+	if callback == "vpn:create" && len(options) == 1 && !ambiguous && !s.isPremium(options[0]) {
 		return s.createTunnelOnRelay(ctx, user, options[0])
 	}
 	if callback != "vpn:create" {
@@ -436,17 +471,46 @@ func (s *Service) createTunnel(ctx context.Context, user User, callback string) 
 		return err
 	}
 	prompt := "<b>Новый туннель</b>\nВ каком приложении будешь подключаться?"
-	if ambiguous {
+	if ambiguous && len(options) == 1 {
 		slog.WarnContext(ctx, "VPN bot found multiple AmneziaWG relays for its WireGuard endpoint", "relay_id", s.config.RelayID)
 		prompt = "<b>Новый туннель</b>\nСейчас можно создать туннель WireGuard. AmneziaWG временно недоступен."
 	}
 	var rows []string
 	for _, relay := range options {
-		rows = append(rows, protocolLabel(relay.Protocol)+":"+createRelayCallback(relay))
+		rows = append(rows, profileLabel(relay.Protocol, s.isPremium(relay))+":"+createRelayCallback(relay))
 	}
 	rows = append(rows, "Отмена:vpn:home")
 	_, err = s.bot.SendHTMLMessage(ctx, user.ChatID, prompt, strings.Join(rows, ";"))
 	return err
+}
+
+func (s *Service) isPremium(relay wireguard.Relay) bool {
+	return s.config.PremiumHost != "" && endpointHost(relay.PublicEndpoint) == s.config.PremiumHost
+}
+
+func profileLabel(protocol string, premium bool) string {
+	label := protocolLabel(protocol)
+	if premium {
+		label += " · Premium"
+	}
+	return label
+}
+
+// Profiles issued before the second host keep their original, neutral endpoint.
+// Use the same rendered config for the file and QR code.
+func (s *Service) profileConfig(credentials wireguard.PeerCredentials, owner PeerOwnership) wireguard.PeerCredentials {
+	if owner.Premium || s.config.PremiumHost == "" || s.config.LegacyHost == "" {
+		return credentials
+	}
+	lines := strings.Split(credentials.ClientConfig, "\n")
+	for i, line := range lines {
+		if endpoint, ok := strings.CutPrefix(line, "Endpoint = "); ok && endpointHost(endpoint) == s.config.PremiumHost {
+			_, port, _ := net.SplitHostPort(endpoint)
+			lines[i] = "Endpoint = " + net.JoinHostPort(s.config.LegacyHost, port)
+		}
+	}
+	credentials.ClientConfig = strings.Join(lines, "\n")
+	return credentials
 }
 
 func tunnelRelays(relays []wireguard.Relay, primaryID string) (options []wireguard.Relay, ambiguous bool) {
@@ -512,11 +576,11 @@ func (s *Service) createTunnelOnRelay(ctx context.Context, user User, relay wire
 		prefix = "vpn"
 	}
 	disabled := false
-	credentials, err := s.wg.CreatePeer(ctx, relay.ID, wireguard.CreatePeerRequest{AutoNamePrefix: prefix, Category: "VPN bot", Enabled: &disabled})
+	credentials, err := s.wg.CreatePeer(ctx, relay.ID, wireguard.CreatePeerRequest{AutoNamePrefix: prefix, AutoNameOwnerID: user.TelegramUserID, ExpectedEndpoint: relay.PublicEndpoint, Category: "VPN bot", Enabled: &disabled})
 	if err != nil {
 		return err
 	}
-	if err := s.store.AddOwnership(ctx, user.TelegramUserID, relay.ID, credentials.Peer.ID, s.admins[user.TelegramUserID]); err != nil {
+	if err := s.store.AddOwnership(ctx, user.TelegramUserID, relay.ID, credentials.Peer.ID, s.admins[user.TelegramUserID], s.isPremium(relay)); err != nil {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		cleanupErr := s.wg.DeletePeer(cleanupCtx, relay.ID, credentials.Peer.ID)
 		cancel()
@@ -533,11 +597,11 @@ func (s *Service) createTunnelOnRelay(ctx context.Context, user User, relay wire
 		}
 		return err
 	}
-	if _, err := s.bot.SendHTMLMessage(ctx, user.ChatID, fmt.Sprintf("<b>Туннель создан</b>\n%s · %s · <code>%s</code>", html.EscapeString(credentials.Peer.Name), protocolLabel(relay.Protocol), html.EscapeString(credentials.Peer.AssignedIP)), ""); err != nil {
+	if _, err := s.bot.SendHTMLMessage(ctx, user.ChatID, fmt.Sprintf("<b>Туннель создан</b>\n%s · %s · <code>%s</code>", html.EscapeString(credentials.Peer.Name), profileLabel(relay.Protocol, s.isPremium(relay)), html.EscapeString(credentials.Peer.AssignedIP)), ""); err != nil {
 		slog.WarnContext(ctx, "VPN bot tunnel-created message failed", "peer_id", credentials.Peer.ID, "error", err)
 	}
 	s.notifyAdminsOfTunnelMutation(ctx, user, credentials.Peer, "создан")
-	return s.deliverCredentials(ctx, user, credentials, relay.Protocol)
+	return s.deliverCredentials(ctx, user, s.profileConfig(credentials, PeerOwnership{Premium: s.isPremium(relay)}), relay.Protocol)
 }
 
 func (s *Service) sendPeer(ctx context.Context, user User, peerID string, messageID int) error {
@@ -553,7 +617,7 @@ func (s *Service) sendPeer(ctx context.Context, user User, peerID string, messag
 		if peer.ID != peerID {
 			continue
 		}
-		text, buttons := peerCard(peer, owner.Protocol)
+		text, buttons := peerCard(peer, owner.Protocol, owner.Premium, user.PremiumAllowed)
 		if messageID > 0 {
 			return s.bot.EditHTMLMessageWithButtons(ctx, user.ChatID, messageID, text, buttons)
 		}
@@ -568,7 +632,7 @@ func (s *Service) beginRename(ctx context.Context, user User, peerID string, mes
 	if err != nil {
 		return s.notOwned(ctx, user.ChatID)
 	}
-	pending := pendingRename{PeerID: peerID, RelayID: owner.RelayID, Protocol: owner.Protocol, MessageID: messageID}
+	pending := pendingRename{PeerID: peerID, RelayID: owner.RelayID, Protocol: owner.Protocol, Premium: owner.Premium, MessageID: messageID}
 	text, buttons := renamePrompt(peerID, "")
 	if messageID > 0 {
 		if err := s.bot.EditHTMLMessageWithButtons(ctx, user.ChatID, messageID, text, buttons); err != nil {
@@ -610,7 +674,7 @@ func (s *Service) renameTunnel(ctx context.Context, user User, pending pendingRe
 		}
 	}
 	s.clearPendingRename(user.TelegramUserID)
-	text, buttons := peerCard(peer, pending.Protocol)
+	text, buttons := peerCard(peer, pending.Protocol, pending.Premium, user.PremiumAllowed)
 	if pending.MessageID > 0 {
 		return s.bot.EditHTMLMessageWithButtons(ctx, user.ChatID, pending.MessageID, text, buttons)
 	}
@@ -646,13 +710,16 @@ func (s *Service) clearPendingRename(userID int64) {
 	s.renameMu.Unlock()
 }
 
-func peerCard(peer wireguard.Peer, protocol string) (string, string) {
+func peerCard(peer wireguard.Peer, protocol string, premium, allowed bool) (string, string) {
 	handshake := "ещё не подключался"
 	if peer.LatestHandshakeAt != nil {
 		handshake = peer.LatestHandshakeAt.Local().Format("02.01 15:04")
 	}
-	text := fmt.Sprintf("<b>%s</b>\nПротокол: %s\nIP: <code>%s</code>\nСтатус: <code>%s</code>\nПоследнее подключение: %s", html.EscapeString(peer.Name), protocolLabel(protocol), html.EscapeString(peer.AssignedIP), enabledLabel(peer.Enabled), handshake)
+	text := fmt.Sprintf("<b>%s</b>\nПротокол: %s\nIP: <code>%s</code>\nСтатус: <code>%s</code>\nПоследнее подключение: %s", html.EscapeString(peer.Name), profileLabel(protocol, premium && allowed), html.EscapeString(peer.AssignedIP), enabledLabel(peer.Enabled), handshake)
 	buttons := fmt.Sprintf("Скачать .conf:vpn:config:%[1]s,QR-код:vpn:qr:%[1]s;Переименовать:vpn:rename:%[1]s,Статистика:vpn:stats:%[1]s;Перевыпустить:vpn:reissue-confirm:%[1]s,Удалить:vpn:delete-confirm:%[1]s;Мои устройства:vpn:list", peer.ID)
+	if premium && !allowed {
+		buttons = fmt.Sprintf("Переименовать:vpn:rename:%[1]s,Статистика:vpn:stats:%[1]s;Удалить:vpn:delete-confirm:%[1]s;Мои устройства:vpn:list", peer.ID)
+	}
 	return text, buttons
 }
 
@@ -682,7 +749,7 @@ func (s *Service) sendConfig(ctx context.Context, user User, peerID string) erro
 		s.completeEvent(ctx, eventID, "CONFIG_DELIVERY_FAILED", details)
 		return err
 	}
-	if err := s.deliverDocument(ctx, eventID, user, credentials, owner.Protocol); err != nil {
+	if err := s.deliverDocument(ctx, eventID, user, s.profileConfig(credentials, owner), owner.Protocol); err != nil {
 		if !errors.Is(err, errTelegramDeliveryUnknown) {
 			return err
 		}
@@ -710,7 +777,7 @@ func (s *Service) sendQR(ctx context.Context, user User, peerID string) error {
 		s.completeEvent(ctx, eventID, "CONFIG_DELIVERY_FAILED", details)
 		return err
 	}
-	png, err := qrcode.Encode(credentials.ClientConfig, qrcode.Medium, 768)
+	png, err := qrcode.Encode(s.profileConfig(credentials, owner).ClientConfig, qrcode.Medium, 768)
 	if err != nil {
 		s.completeEvent(ctx, eventID, "CONFIG_DELIVERY_FAILED", details)
 		return err
@@ -741,7 +808,7 @@ func (s *Service) sendStats(ctx context.Context, user User, peerID string) error
 }
 
 func (s *Service) confirmReissue(ctx context.Context, user User, peerID string) error {
-	if _, err := s.store.Ownership(ctx, user.TelegramUserID, peerID); err != nil {
+	if owner, err := s.store.Ownership(ctx, user.TelegramUserID, peerID); err != nil || (owner.Premium && !user.PremiumAllowed) {
 		return s.notOwned(ctx, user.ChatID)
 	}
 	text := "<b>Перевыпустить туннель?</b>\nСтарый QR и файл перестанут работать после синхронизации сервера."
@@ -755,6 +822,9 @@ func (s *Service) reissue(ctx context.Context, user User, peerID string) error {
 	if err != nil {
 		return s.notOwned(ctx, user.ChatID)
 	}
+	if owner.Premium && !user.PremiumAllowed {
+		return s.notOwned(ctx, user.ChatID)
+	}
 	credentials, err := s.wg.ReissuePeerCredentialsForVPNBot(ctx, owner.RelayID, peerID, user.TelegramUserID)
 	if err != nil {
 		return err
@@ -762,7 +832,7 @@ func (s *Service) reissue(ctx context.Context, user User, peerID string) error {
 	if _, err := s.bot.SendHTMLMessage(ctx, user.ChatID, "Туннель перевыпущен. Отправляю новый QR и файл.", ""); err != nil {
 		slog.WarnContext(ctx, "VPN bot reissue confirmation message failed", "peer_id", peerID, "error", err)
 	}
-	return s.deliverCredentials(ctx, user, credentials, owner.Protocol)
+	return s.deliverCredentials(ctx, user, s.profileConfig(credentials, owner), owner.Protocol)
 }
 
 func (s *Service) confirmDelete(ctx context.Context, user User, peerID string) error {
@@ -994,6 +1064,20 @@ func (s *Service) dispatchAdmin(ctx context.Context, message telegram.InboundMes
 			return s.sendAdminUsers(ctx, message.ChatID, false)
 		}
 		return s.adminSetStatus(ctx, message, userID, expected, revision, StatusBlocked)
+	case s.config.PremiumHost != "" && message.Callback && (strings.HasPrefix(text, "vpn:admin:grant:") || strings.HasPrefix(text, "vpn:admin:revoke:")):
+		_, value, _ := strings.Cut(strings.TrimPrefix(text, "vpn:admin:"), ":")
+		id, status, revision, ok := parseAdminDecision(value)
+		if !ok || status != StatusApproved || (s.admins[id] && id != message.UserID) {
+			return s.sendAdminUsers(ctx, message.ChatID, false)
+		}
+		lock := s.issuanceLock(id)
+		lock.Lock()
+		defer lock.Unlock()
+		allowed := strings.HasPrefix(text, "vpn:admin:grant:")
+		if _, err := s.store.SetPremiumIf(ctx, id, message.UserID, revision, allowed); err != nil && !errors.Is(err, ErrStaleDecision) {
+			return err
+		}
+		return s.sendAdminUser(ctx, message.ChatID, message.MessageID, id)
 	case message.Callback && strings.HasPrefix(text, "vpn:admin:limit:"):
 		userID, limit, revision, ok := parseAdminLimit(strings.TrimPrefix(text, "vpn:admin:limit:"))
 		if !ok {
@@ -1053,6 +1137,14 @@ func (s *Service) sendAdminUser(ctx context.Context, chatID int64, messageID int
 	}
 	text := fmt.Sprintf("<b>%s</b>\nID: <code>%d</code>\nСтатус: <code>%s</code>\nТуннели: <code>%s</code>", userLabel(user), user.TelegramUserID, statusLabel(user.Status), s.tunnelCountLabel(user, len(owned)))
 	rows := []string{}
+	if user.Status == StatusApproved && s.config.PremiumHost != "" && (!s.admins[userID] || userID == chatID) {
+		action, label, state := "grant", "Разрешить Premium", "нет"
+		if user.PremiumAllowed {
+			action, label, state = "revoke", "Запретить Premium", "да"
+		}
+		text += "\nВыдача Premium: <code>" + state + "</code>"
+		rows = append(rows, label+":"+adminDecisionCallback(action, userID, user.Status, user.AccessRevision))
+	}
 	if !s.admins[userID] {
 		if user.Status != StatusApproved {
 			rows = append(rows, fmt.Sprintf("✅ Одобрить:%s", adminDecisionCallback("approve", userID, user.Status, user.AccessRevision)))

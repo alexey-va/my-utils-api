@@ -172,7 +172,7 @@ func TestStoreApprovalAndOwnershipIsolation(t *testing.T) {
 	if err := pool.QueryRow(ctx, `INSERT INTO wireguard_peers(id,relay_id,name,public_key,private_key_ciphertext,private_key_nonce,assigned_ip,created_at,updated_at) VALUES(gen_random_uuid(),$1::uuid,'Phone',$2,'cipher','nonce','10.89.0.2',now(),now()) RETURNING id::text`, relayID, fmt.Sprintf("public-%d", userID)).Scan(&peerID); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.AddOwnership(ctx, userID, relayID, peerID, false); err != nil {
+	if err := store.AddOwnership(ctx, userID, relayID, peerID, false, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.SetPeerLimit(ctx, userID, 7, 1); err != nil {
@@ -182,10 +182,10 @@ func TestStoreApprovalAndOwnershipIsolation(t *testing.T) {
 	if err := pool.QueryRow(ctx, `INSERT INTO wireguard_peers(id,relay_id,name,public_key,private_key_ciphertext,private_key_nonce,assigned_ip,created_at,updated_at) VALUES(gen_random_uuid(),$1::uuid,'Tablet',$2,'cipher','nonce','10.89.0.3',now(),now()) RETURNING id::text`, relayID, fmt.Sprintf("public-second-%d", userID)).Scan(&secondPeerID); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.AddOwnership(ctx, userID, relayID, secondPeerID, false); !errors.Is(err, ErrPeerLimitReached) {
+	if err := store.AddOwnership(ctx, userID, relayID, secondPeerID, false, false); !errors.Is(err, ErrPeerLimitReached) {
 		t.Fatalf("second ownership error = %v, want ErrPeerLimitReached", err)
 	}
-	if err := store.AddOwnership(ctx, userID, relayID, secondPeerID, true); err != nil {
+	if err := store.AddOwnership(ctx, userID, relayID, secondPeerID, true, false); err != nil {
 		t.Fatalf("unlimited ownership error = %v", err)
 	}
 	owned, err := store.Ownership(ctx, userID, peerID)
@@ -198,7 +198,7 @@ func TestStoreApprovalAndOwnershipIsolation(t *testing.T) {
 	if _, err := store.BlockUser(ctx, userID, 7); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.AddOwnership(ctx, userID, relayID, secondPeerID, true); !errors.Is(err, ErrAccessNotApproved) {
+	if err := store.AddOwnership(ctx, userID, relayID, secondPeerID, true, false); !errors.Is(err, ErrAccessNotApproved) {
 		t.Fatalf("blocked ownership error = %v, want ErrAccessNotApproved", err)
 	}
 	if user, err = store.ApproveUser(ctx, userID, 7); err != nil || user.Status != StatusApproved {
@@ -220,7 +220,7 @@ func TestStoreApprovalAndOwnershipIsolation(t *testing.T) {
 	if disabledPeers != 2 {
 		t.Fatalf("enabled owned peers after rejection; disabled=%d", disabledPeers)
 	}
-	if err := store.AddOwnership(ctx, userID, relayID, secondPeerID, true); !errors.Is(err, ErrAccessNotApproved) {
+	if err := store.AddOwnership(ctx, userID, relayID, secondPeerID, true, false); !errors.Is(err, ErrAccessNotApproved) {
 		t.Fatalf("rejected ownership error = %v, want ErrAccessNotApproved", err)
 	}
 	if user, err = store.ApproveUser(ctx, userID, 7); err != nil || user.Status != StatusApproved {
@@ -328,7 +328,7 @@ func TestBlockUserSerializesWithOwnershipAndRejectsTheLatePeer(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := store.AddOwnership(ctx, userID, relayID, ownedPeerID, false); err != nil {
+	if err := store.AddOwnership(ctx, userID, relayID, ownedPeerID, false, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -350,7 +350,7 @@ func TestBlockUserSerializesWithOwnershipAndRejectsTheLatePeer(t *testing.T) {
 	}
 
 	waitCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
-	err = store.AddOwnership(waitCtx, userID, relayID, latePeerID, false)
+	err = store.AddOwnership(waitCtx, userID, relayID, latePeerID, false, false)
 	cancel()
 	if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
 		t.Fatalf("concurrent ownership error = %v, want bounded row-lock cancellation", err)
@@ -365,7 +365,7 @@ func TestBlockUserSerializesWithOwnershipAndRejectsTheLatePeer(t *testing.T) {
 	if result.err != nil || result.user.Status != StatusBlocked {
 		t.Fatalf("blocked user=%#v error=%v", result.user, result.err)
 	}
-	if err := store.AddOwnership(ctx, userID, relayID, latePeerID, false); !errors.Is(err, ErrAccessNotApproved) {
+	if err := store.AddOwnership(ctx, userID, relayID, latePeerID, false, false); !errors.Is(err, ErrAccessNotApproved) {
 		t.Fatalf("late ownership after block error = %v, want ErrAccessNotApproved", err)
 	}
 	var enabled bool
@@ -409,7 +409,7 @@ func TestAddOwnershipRejectsNonApprovedUser(t *testing.T) {
 	}
 	relayID, peerID := insertVPNBotPeer(t, pool, userID, false)
 
-	if err := store.AddOwnership(ctx, userID, relayID, peerID, false); err == nil {
+	if err := store.AddOwnership(ctx, userID, relayID, peerID, false, false); err == nil {
 		t.Fatal("AddOwnership() error = nil for a pending user")
 	}
 	var owners int
@@ -441,7 +441,7 @@ func TestAddOwnershipAtomicallyActivatesApprovedPeer(t *testing.T) {
 	}
 	relayID, peerID := insertVPNBotPeer(t, pool, userID, false)
 
-	if err := store.AddOwnership(ctx, userID, relayID, peerID, false); err != nil {
+	if err := store.AddOwnership(ctx, userID, relayID, peerID, false, false); err != nil {
 		t.Fatal(err)
 	}
 	var enabled bool
@@ -501,7 +501,7 @@ func TestEnsureAdminRecoversBlockedOwnedPeers(t *testing.T) {
 		t.Fatal(err)
 	}
 	relayID, peerID := insertVPNBotPeer(t, pool, userID, false)
-	if err := store.AddOwnership(ctx, userID, relayID, peerID, true); err != nil {
+	if err := store.AddOwnership(ctx, userID, relayID, peerID, true, false); err != nil {
 		t.Fatal(err)
 	}
 	blocked, err := store.BlockUser(ctx, userID, userID)
@@ -538,7 +538,7 @@ func TestBeginApprovedDeliveryCommitsBeforeBlock(t *testing.T) {
 		t.Fatal(err)
 	}
 	relayID, peerID := insertVPNBotPeer(t, pool, userID, false)
-	if err := store.AddOwnership(ctx, userID, relayID, peerID, false); err != nil {
+	if err := store.AddOwnership(ctx, userID, relayID, peerID, false, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -582,7 +582,7 @@ func TestBeginApprovedDeliveryReleasesSinglePoolConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	relayID, peerID := insertVPNBotPeer(t, pool, userID, true)
-	if err := store.AddOwnership(ctx, userID, relayID, peerID, false); err != nil {
+	if err := store.AddOwnership(ctx, userID, relayID, peerID, false, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -788,4 +788,171 @@ func insertVPNBotPeer(t *testing.T, pool *pgxpool.Pool, userID int64, enabled bo
 		t.Fatal(err)
 	}
 	return relayID, peerID
+}
+
+func TestPremiumIssuanceAndRevocation(t *testing.T) {
+	pool, ctx := vpnBotTestPool(t)
+	id := time.Now().UnixNano() & 0x3fffffffffffffff
+	store := NewStore(pool)
+	t.Cleanup(func() {
+		_, _ = pool.Exec(ctx, `DELETE FROM wireguard_vpn_bot_audit_events WHERE target_telegram_user_id=$1`, id)
+		_, _ = pool.Exec(ctx, `DELETE FROM wireguard_vpn_bot_users WHERE telegram_user_id=$1`, id)
+	})
+	identity := Identity{TelegramUserID: id, ChatID: id, DisplayName: "Demo"}
+	u, _, err := store.RequestAccess(ctx, identity)
+	if err != nil || u.PremiumAllowed {
+		t.Fatal("new account must not have premium", err)
+	}
+	if _, err = store.SetPremiumIf(ctx, id, 7, u.AccessRevision, true); !errors.Is(err, ErrStaleDecision) {
+		t.Fatal("pending account accepted grant", err)
+	}
+	if _, err = store.ApproveUser(ctx, id, 7); err != nil {
+		t.Fatal(err)
+	}
+	u, err = store.SetPeerLimit(ctx, id, 7, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	cipher, err := wireguard.NewCredentialsCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wg := wireguard.NewService(pool, cipher)
+	primary := fmt.Sprintf("vpn-%d.example", id)
+	premium := "premium-" + primary
+	var relays []wireguard.Relay
+	for _, host := range []string{primary, premium} {
+		for _, proto := range []string{wireguard.ProtocolWireGuard, wireguard.ProtocolAmneziaWG} {
+			req := wireguard.CreateRelayRequest{Name: proto + " " + host, Protocol: proto, PublicEndpoint: host + ":51820", ClientCIDR: "10.89.0.0/28", ClientDNS: "10.89.0.1"}
+			if proto == wireguard.ProtocolAmneziaWG {
+				req.PublicEndpoint = host + ":51821"
+				req.ClientCIDR = "10.90.0.0/28"
+				req.ClientDNS = "10.90.0.1"
+				req.AmneziaParameters = map[string]string{"Jc": "4", "Jmin": "40", "Jmax": "70", "S1": "24", "S2": "16", "S3": "8", "S4": "4", "H1": "101", "H2": "202", "H3": "303", "H4": "404"}
+			}
+			r, err := wg.CreateRelay(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				_, _ = pool.Exec(ctx, `DELETE FROM wireguard_peers WHERE relay_id=$1::uuid`, r.ID)
+				_, _ = pool.Exec(ctx, `DELETE FROM wireguard_relays WHERE id=$1::uuid`, r.ID)
+			})
+			if err = wg.Heartbeat(ctx, r.ID, wireguard.Heartbeat{ServerPublicKey: key, PublicEndpoint: r.PublicEndpoint}); err != nil {
+				t.Fatal(err)
+			}
+			relays = append(relays, r.Relay)
+		}
+	}
+	bot := &fakeMessenger{}
+	service := NewService(Config{AdminUserIDs: []int64{7}, RelayID: relays[0].ID, PremiumHost: premium, LegacyHost: "legacy.example"}, store, wg, bot)
+	press := func(user int64, action string) {
+		t.Helper()
+		err := service.Dispatch(ctx, telegram.InboundMessage{ChatID: user, UserID: user, MessageID: 12, ChatType: "private", Username: "demo", Text: action, Callback: true})
+		if err != nil {
+			t.Fatalf("dispatch %s: %v", action, err)
+		}
+	}
+	last := func() string { return bot.buttons[len(bot.buttons)-1] }
+	hidden := func() {
+		t.Helper()
+		for _, s := range []string{strings.Join(bot.messages, " "), strings.Join(bot.buttons, " "), bot.fileContent, bot.photoCaption, bot.fileCaption, fmt.Sprint(bot.edits)} {
+			for _, word := range []string{"premium", "преми", "обычный", relays[2].ID, relays[3].ID} {
+				if strings.Contains(strings.ToLower(s), word) {
+					t.Fatalf("restricted menu leaked %s", word)
+				}
+			}
+		}
+	}
+	for _, action := range []string{"/start", "/help", "/tunnels", "vpn:create", createRelayCallback(relays[2]), createRelayCallback(relays[3]), adminDecisionCallback("grant", id, StatusApproved, u.AccessRevision)} {
+		press(id, action)
+	}
+	hidden()
+	if bot.documents != 0 || bot.photos != 0 {
+		t.Fatal("forged callback delivered a profile")
+	}
+	// A profile created before tiering must still be usable without disclosing the new hostname.
+	if _, err := wg.CreatePeer(ctx, relays[2].ID, wireguard.CreatePeerRequest{AutoNamePrefix: "old", ExpectedEndpoint: relays[0].PublicEndpoint}); err == nil {
+		t.Fatal("stale relay endpoint accepted")
+	}
+	legacy, err := wg.CreatePeer(ctx, relays[2].ID, wireguard.CreatePeerRequest{AutoNamePrefix: "old"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.AddOwnership(ctx, id, relays[2].ID, legacy.Peer.ID, false, true); !errors.Is(err, ErrAccessNotApproved) {
+		t.Fatal("store accepted unapproved premium", err)
+	}
+	if err = store.AddOwnership(ctx, id, relays[2].ID, legacy.Peer.ID, false, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{"vpn:config:", "vpn:qr:", "vpn:reissue:"} {
+		press(id, action+legacy.Peer.ID)
+	}
+	hidden()
+	if !strings.Contains(bot.fileContent, "Endpoint = legacy.example:51820") || bot.photos != 2 || bot.documents != 2 {
+		t.Fatal("legacy delivery failed")
+	}
+	press(7, fmt.Sprintf("vpn:admin:user:%d", id))
+	grant := buttonCallback(t, last(), "Разрешить Premium")
+	press(7, grant)
+	revoke := buttonCallback(t, bot.edits[len(bot.edits)-1].buttons, "Запретить Premium")
+	for _, r := range relays[2:] {
+		press(id, "vpn:create")
+		press(id, buttonCallback(t, last(), protocolLabel(r.Protocol)+" · Premium"))
+		if !strings.Contains(bot.fileContent, "Endpoint = "+r.PublicEndpoint+"\n") {
+			t.Fatal("wrong endpoint")
+		}
+	}
+	premiumFileName := bot.fileName
+	if bot.photos != 4 || bot.documents != 4 {
+		t.Fatal("missing premium delivery")
+	}
+	owners, err := store.OwnedPeers(ctx, id)
+	if err != nil || len(owners) != 3 || !owners[1].Premium || !owners[2].Premium {
+		t.Fatal("tier not persisted", err)
+	}
+	press(id, "vpn:list")
+	if strings.Count(last(), "Premium") != 2 {
+		t.Fatal("missing device labels")
+	}
+	press(7, revoke)
+	press(7, grant)
+	u, err = store.User(ctx, id)
+	if err != nil || u.PremiumAllowed {
+		t.Fatal("stale grant restored premium", err)
+	}
+	var changes int
+	if err = pool.QueryRow(ctx, `SELECT count(*) FROM wireguard_vpn_bot_audit_events WHERE target_telegram_user_id=$1 AND actor_telegram_user_id=7 AND action='PREMIUM_CHANGED'`, id).Scan(&changes); err != nil || changes != 2 {
+		t.Fatal("unexpected audit count", changes, err)
+	}
+	*bot = fakeMessenger{}
+	press(id, "vpn:list")
+	press(id, "vpn:create")
+	for _, r := range relays[2:] {
+		press(id, createRelayCallback(r))
+	}
+	for _, o := range owners[1:] {
+		for _, action := range []string{"vpn:peer:", "vpn:config:", "vpn:qr:", "vpn:reissue-confirm:", "vpn:reissue:"} {
+			press(id, action+o.PeerID)
+		}
+		if _, err = wg.ReissuePeerCredentialsForVPNBot(ctx, o.RelayID, o.PeerID, id); err == nil {
+			t.Fatal("revocation did not stop key rotation")
+		}
+		if _, _, err = store.BeginApprovedDelivery(ctx, id, o.PeerID, "conf"); !errors.Is(err, ErrAccessNotApproved) {
+			t.Fatal("revoked delivery accepted", err)
+		}
+	}
+	hidden()
+	if bot.photos != 0 || bot.documents != 0 {
+		t.Fatal("revoked credential delivered")
+	}
+	press(id, "vpn:create")
+	press(id, buttonCallback(t, last(), "AmneziaWG"))
+	if bot.fileName == premiumFileName {
+		t.Fatal("two hosts produced the same import filename")
+	}
+	if bot.documents != 1 || !strings.Contains(bot.fileContent, "Endpoint = "+primary+":51821") {
+		t.Fatal("revocation affected standard access")
+	}
 }

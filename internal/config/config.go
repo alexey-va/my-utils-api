@@ -109,6 +109,8 @@ type VPNTelegram struct {
 	BotToken       string
 	AdminUserIDs   []int64
 	RelayID        string
+	PremiumHost    string
+	LegacyHost     string
 }
 
 type OpenRouter struct {
@@ -275,6 +277,8 @@ func Load(lookup LookupEnv) (Config, error) {
 			BotToken:       get("VPN_TELEGRAM_BOT_TOKEN", ""),
 			AdminUserIDs:   parseInt64List(get("VPN_TELEGRAM_ADMIN_USER_IDS", "")),
 			RelayID:        strings.TrimSpace(get("VPN_TELEGRAM_RELAY_ID", "")),
+			PremiumHost:    strings.TrimSuffix(strings.ToLower(strings.TrimSpace(get("VPN_TELEGRAM_PREMIUM_HOST", ""))), "."),
+			LegacyHost:     strings.TrimSuffix(strings.ToLower(strings.TrimSpace(get("VPN_TELEGRAM_LEGACY_HOST", ""))), "."),
 		},
 		OpenRouter: OpenRouter{
 			APIKey:      get("OPENROUTER_API_KEY", ""),
@@ -325,6 +329,11 @@ func (c Config) validate() error {
 		}
 		if strings.TrimSpace(c.VPNTelegram.RelayID) == "" {
 			return errors.New("VPN_TELEGRAM_RELAY_ID is required when VPN Telegram is enabled")
+		}
+		if host, alias := c.VPNTelegram.PremiumHost, c.VPNTelegram.LegacyHost; host != "" || alias != "" {
+			if host == "" || alias == "" || host == alias || strings.ContainsAny(host+alias, " /:\r\n\t") {
+				return errors.New("VPN_TELEGRAM_PREMIUM_HOST and VPN_TELEGRAM_LEGACY_HOST must be distinct hostnames")
+			}
 		}
 		if strings.TrimSpace(c.VPNTelegram.BotToken) == strings.TrimSpace(c.Telegram.BotToken) && c.Telegram.Enabled {
 			return errors.New("VPN_TELEGRAM_BOT_TOKEN must be different from TELEGRAM_BOT_TOKEN")

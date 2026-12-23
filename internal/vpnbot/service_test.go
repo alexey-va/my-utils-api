@@ -164,18 +164,28 @@ func (f *fakeRepository) SetPeerLimitIf(_ context.Context, id, _ int64, expected
 	f.events = append(f.events, "PEER_LIMIT_CHANGED")
 	return user, nil
 }
+func (f *fakeRepository) SetPremiumIf(_ context.Context, id, adminID, revision int64, allowed bool) (User, error) {
+	u := f.users[id]
+	if u.Status != StatusApproved || u.AccessRevision != revision {
+		return User{}, ErrStaleDecision
+	}
+	u.PremiumAllowed = allowed
+	u.AccessRevision++
+	f.users[id] = u
+	return u, nil
+}
 func (f *fakeRepository) OwnedPeers(_ context.Context, id int64) ([]PeerOwnership, error) {
 	f.calls = append(f.calls, "owned-peers")
 	return append([]PeerOwnership(nil), f.owners[id]...), nil
 }
-func (f *fakeRepository) AddOwnership(_ context.Context, id int64, relayID, peerID string, _ bool) error {
+func (f *fakeRepository) AddOwnership(_ context.Context, id int64, relayID, peerID string, _ bool, premium bool) error {
 	if f.addOwnershipErr != nil {
 		return f.addOwnershipErr
 	}
 	if f.owners == nil {
 		f.owners = map[int64][]PeerOwnership{}
 	}
-	f.owners[id] = append(f.owners[id], PeerOwnership{PeerID: peerID, RelayID: relayID})
+	f.owners[id] = append(f.owners[id], PeerOwnership{PeerID: peerID, RelayID: relayID, Premium: premium})
 	f.events = append(f.events, "TUNNEL_CREATED")
 	return nil
 }
@@ -197,6 +207,9 @@ func (f *fakeRepository) BeginApprovedDelivery(ctx context.Context, id int64, pe
 	owner, err := f.Ownership(ctx, id, peerID)
 	if err != nil {
 		return PeerOwnership{}, "", err
+	}
+	if owner.Premium && !f.users[id].PremiumAllowed {
+		return PeerOwnership{}, "", ErrAccessNotApproved
 	}
 	if f.eventIndexes == nil {
 		f.eventIndexes = map[string]int{}
@@ -1398,5 +1411,54 @@ func TestWarmPublishesDeterministicCommandMenu(t *testing.T) {
 	}
 	if len(bot.commands) != 3 || bot.commands[0].Command != "start" || len(bot.chatCommands) != 0 {
 		t.Fatalf("commands=%#v adminCommands=%#v", bot.commands, bot.chatCommands)
+	}
+}
+
+type pausingMessenger struct {
+	*fakeMessenger
+	started chan struct{}
+	resume  chan struct{}
+}
+
+func (m *pausingMessenger) SendPhoto(ctx context.Context, id int64, png []byte, caption string) error {
+	close(m.started)
+	<-m.resume
+	return m.fakeMessenger.SendPhoto(ctx, id, png, caption)
+}
+
+func TestPremiumRevocationWaitsForKeyDelivery(t *testing.T) {
+	id := int64(42)
+	peer := "00000000-0000-0000-0000-000000000022"
+	store := &fakeRepository{users: map[int64]User{id: {Identity: Identity{TelegramUserID: id, ChatID: id}, Status: StatusApproved, AccessRevision: 1, PremiumAllowed: true}}, owners: map[int64][]PeerOwnership{id: {{PeerID: peer, RelayID: "r", Protocol: wireguard.ProtocolWireGuard, Premium: true}}}}
+	bot := &pausingMessenger{fakeMessenger: &fakeMessenger{}, started: make(chan struct{}), resume: make(chan struct{})}
+	wg := &fakeWireGuard{peers: []wireguard.Peer{{ID: peer}}}
+	service := NewService(Config{AdminUserIDs: []int64{7}, PremiumHost: "premium.example", LegacyHost: "old.example"}, store, wg, bot)
+	dispatch := func(uid int64, action string) error {
+		return service.Dispatch(context.Background(), telegram.InboundMessage{ChatID: uid, UserID: uid, Text: action, Callback: true, MessageID: 5})
+	}
+	done := make(chan error, 2)
+	go func() { done <- dispatch(id, "vpn:reissue:"+peer) }()
+	select {
+	case <-bot.started:
+	case err := <-done:
+		t.Fatalf("no photo: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("photo timeout")
+	}
+	go func() { done <- dispatch(7, adminDecisionCallback("revoke", id, StatusApproved, 1)) }()
+	select {
+	case err := <-done:
+		close(bot.resume)
+		t.Fatalf("revocation interrupted delivery: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(bot.resume)
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if store.users[id].PremiumAllowed || bot.photos != 1 || bot.documents != 1 {
+		t.Fatal("issuance and revocation out of order")
 	}
 }

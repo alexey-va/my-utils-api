@@ -308,6 +308,7 @@ func run(ctx context.Context) error {
 	}
 	if cfg.VPNTelegram.Enabled {
 		vpnTelegramMenu = vpnbot.NewService(vpnbot.Config{
+			PremiumHost: cfg.VPNTelegram.PremiumHost, LegacyHost: cfg.VPNTelegram.LegacyHost,
 			RelayID: cfg.VPNTelegram.RelayID, AdminUserIDs: cfg.VPNTelegram.AdminUserIDs,
 		}, vpnbot.NewStore(pool), wireGuardService, vpnTelegramClient)
 		vpnTelegramRunner = telegram.NewRunner(vpnTelegramClient, vpnTelegramMenu, cfg.VPNTelegram.PollingEnabled)

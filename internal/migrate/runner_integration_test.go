@@ -37,8 +37,8 @@ func TestRunnerAppliesFlywaySchemaAndIsIdempotent(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM flyway_schema_history WHERE success`).Scan(&successful); err != nil {
 		t.Fatalf("count schema history: %v", err)
 	}
-	if successful != 39 {
-		t.Errorf("successful migration rows = %d, want 39", successful)
+	if successful != 40 {
+		t.Errorf("successful migration rows = %d, want 40", successful)
 	}
 	for _, table := range []string{"users", "workout_entries", "app_settings", "agent_test_sandbox_states", "wireguard_peer_metric_samples", "wireguard_exit_health_samples", "wireguard_peer_categories", "wireguard_vpn_bot_users", "wireguard_vpn_bot_peer_owners", "wireguard_vpn_bot_audit_events", "business_workspaces", "business_files", "telegram_inbox", "scheduled_jobs"} {
 		var exists bool

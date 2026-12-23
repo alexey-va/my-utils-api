@@ -39,6 +39,7 @@ type User struct {
 	Status         Status
 	AccessRevision int64
 	PeerLimit      int
+	PremiumAllowed bool
 	ApprovedBy     *int64
 	RequestedAt    time.Time
 	DecidedAt      *time.Time
@@ -50,6 +51,7 @@ type PeerOwnership struct {
 	PeerID    string
 	RelayID   string
 	Protocol  string
+	Premium   bool
 	CreatedAt time.Time
 }
 
@@ -57,7 +59,7 @@ type Store struct{ pool *pgxpool.Pool }
 
 func NewStore(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
 
-const userColumns = `telegram_user_id,chat_id,username,display_name,status,access_revision,peer_limit,approved_by,requested_at,decided_at,created_at,updated_at`
+const userColumns = `telegram_user_id,chat_id,username,display_name,status,access_revision,peer_limit,premium_allowed,approved_by,requested_at,decided_at,created_at,updated_at`
 
 type scanner interface{ Scan(...any) error }
 
@@ -65,7 +67,7 @@ func scanUser(source scanner) (User, error) {
 	var user User
 	err := source.Scan(
 		&user.TelegramUserID, &user.ChatID, &user.Username, &user.DisplayName,
-		&user.Status, &user.AccessRevision, &user.PeerLimit, &user.ApprovedBy, &user.RequestedAt,
+		&user.Status, &user.AccessRevision, &user.PeerLimit, &user.PremiumAllowed, &user.ApprovedBy, &user.RequestedAt,
 		&user.DecidedAt, &user.CreatedAt, &user.UpdatedAt,
 	)
 	return user, err
@@ -357,6 +359,28 @@ func (s *Store) setPeerLimit(ctx context.Context, telegramUserID, adminUserID in
 	return updated, nil
 }
 
+func (s *Store) SetPremiumIf(ctx context.Context, userID, adminID, revision int64, allowed bool) (User, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return User{}, err
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	user, err := scanUser(tx.QueryRow(ctx, `UPDATE wireguard_vpn_bot_users
+ SET premium_allowed=$3,access_revision=access_revision+1,updated_at=now()
+ WHERE telegram_user_id=$1 AND access_revision=$2 AND status='APPROVED'
+ RETURNING `+userColumns, userID, revision, allowed))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return User{}, ErrStaleDecision
+	}
+	if err != nil {
+		return User{}, err
+	}
+	if _, err = createAuditEvent(ctx, tx, adminID, userID, "PREMIUM_CHANGED", "", map[string]any{"allowed": allowed}); err != nil {
+		return User{}, err
+	}
+	return user, tx.Commit(ctx)
+}
+
 func (s *Store) OwnedPeers(ctx context.Context, telegramUserID int64) ([]PeerOwnership, error) {
 	return queryOwnedPeers(ctx, s.pool, telegramUserID)
 }
@@ -365,7 +389,7 @@ type rowsQuerier interface {
 	Query(context.Context, string, ...any) (pgx.Rows, error)
 }
 
-const ownedPeersForUser = `SELECT owner.peer_id::text,peer.relay_id::text,relay.protocol,owner.created_at
+const ownedPeersForUser = `SELECT owner.peer_id::text,peer.relay_id::text,relay.protocol,owner.premium,owner.created_at
 	FROM wireguard_vpn_bot_peer_owners owner
 	JOIN wireguard_peers peer ON peer.id=owner.peer_id
 	JOIN wireguard_relays relay ON relay.id=peer.relay_id
@@ -375,7 +399,7 @@ const ownedPeerByID = ownedPeersForUser + ` AND owner.peer_id=$2::uuid`
 
 func scanOwnership(source scanner) (PeerOwnership, error) {
 	var owner PeerOwnership
-	err := source.Scan(&owner.PeerID, &owner.RelayID, &owner.Protocol, &owner.CreatedAt)
+	err := source.Scan(&owner.PeerID, &owner.RelayID, &owner.Protocol, &owner.Premium, &owner.CreatedAt)
 	return owner, err
 }
 
@@ -396,7 +420,7 @@ func queryOwnedPeers(ctx context.Context, source rowsQuerier, telegramUserID int
 	return result, rows.Err()
 }
 
-func (s *Store) AddOwnership(ctx context.Context, telegramUserID int64, relayID, peerID string, ignorePeerLimit bool) error {
+func (s *Store) AddOwnership(ctx context.Context, telegramUserID int64, relayID, peerID string, ignorePeerLimit, premium bool) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -404,10 +428,11 @@ func (s *Store) AddOwnership(ctx context.Context, telegramUserID int64, relayID,
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
 	var status Status
 	var peerLimit int
-	if err := tx.QueryRow(ctx, `SELECT status,peer_limit FROM wireguard_vpn_bot_users WHERE telegram_user_id=$1 FOR UPDATE`, telegramUserID).Scan(&status, &peerLimit); err != nil {
+	var allowed bool
+	if err := tx.QueryRow(ctx, `SELECT status,peer_limit,premium_allowed FROM wireguard_vpn_bot_users WHERE telegram_user_id=$1 FOR UPDATE`, telegramUserID).Scan(&status, &peerLimit, &allowed); err != nil {
 		return err
 	}
-	if status != StatusApproved {
+	if status != StatusApproved || (premium && !allowed) {
 		return ErrAccessNotApproved
 	}
 	var ownedCount int
@@ -425,7 +450,7 @@ func (s *Store) AddOwnership(ctx context.Context, telegramUserID int64, relayID,
 	if err := tx.QueryRow(ctx, `SELECT enabled FROM wireguard_peers WHERE id=$1::uuid AND relay_id=$2::uuid FOR UPDATE`, peerID, relayID).Scan(&enabled); err != nil {
 		return err
 	}
-	result, err := tx.Exec(ctx, `INSERT INTO wireguard_vpn_bot_peer_owners(peer_id,telegram_user_id) SELECT id,$2 FROM wireguard_peers WHERE id=$1::uuid AND relay_id=$3::uuid ON CONFLICT(peer_id) DO NOTHING`, peerID, telegramUserID, relayID)
+	result, err := tx.Exec(ctx, `INSERT INTO wireguard_vpn_bot_peer_owners(peer_id,telegram_user_id,premium) SELECT id,$2,$4 FROM wireguard_peers WHERE id=$1::uuid AND relay_id=$3::uuid ON CONFLICT(peer_id) DO NOTHING`, peerID, telegramUserID, relayID, premium)
 	if err != nil {
 		return err
 	}
@@ -462,7 +487,8 @@ func (s *Store) BeginApprovedDelivery(ctx context.Context, telegramUserID int64,
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
 	var status Status
-	if err := tx.QueryRow(ctx, `SELECT status FROM wireguard_vpn_bot_users WHERE telegram_user_id=$1 FOR UPDATE`, telegramUserID).Scan(&status); err != nil {
+	var allowed bool
+	if err := tx.QueryRow(ctx, `SELECT status,premium_allowed FROM wireguard_vpn_bot_users WHERE telegram_user_id=$1 FOR UPDATE`, telegramUserID).Scan(&status, &allowed); err != nil {
 		return PeerOwnership{}, "", err
 	}
 	if status != StatusApproved {
@@ -471,6 +497,9 @@ func (s *Store) BeginApprovedDelivery(ctx context.Context, telegramUserID int64,
 	owner, err := scanOwnership(tx.QueryRow(ctx, ownedPeerByID, telegramUserID, peerID))
 	if err != nil {
 		return PeerOwnership{}, "", err
+	}
+	if owner.Premium && !allowed {
+		return PeerOwnership{}, "", ErrAccessNotApproved
 	}
 	eventID, err := createAuditEvent(ctx, tx, telegramUserID, telegramUserID, "CONFIG_DELIVERY_ATTEMPTED", peerID, map[string]any{"format": clean(format, 16)})
 	if err != nil {

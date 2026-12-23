@@ -182,3 +182,17 @@ func mapLookup(values map[string]string) LookupEnv {
 		return value, ok
 	}
 }
+
+func TestVPNTelegramEndpointPair(t *testing.T) {
+	env := map[string]string{"MYUTILS_VPN_TELEGRAM_ENABLED": "true", "VPN_TELEGRAM_BOT_TOKEN": "test", "VPN_TELEGRAM_ADMIN_USER_IDS": "7", "VPN_TELEGRAM_RELAY_ID": "relay", "VPN_TELEGRAM_PREMIUM_HOST": "Premium.Example."}
+	for _, host := range []string{"", "premium.example", "premium.example.", "bad\nname", "host:123"} {
+		env["VPN_TELEGRAM_LEGACY_HOST"] = host
+		if _, err := Load(mapLookup(env)); err == nil {
+			t.Fatalf("accepted legacy host %q", host)
+		}
+	}
+	env["VPN_TELEGRAM_LEGACY_HOST"] = "old.example"
+	if cfg, err := Load(mapLookup(env)); err != nil || cfg.VPNTelegram.PremiumHost != "premium.example" {
+		t.Fatal("valid pair", err)
+	}
+}

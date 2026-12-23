@@ -526,6 +526,9 @@ func (s *Service) CreatePeer(ctx context.Context, relayID string, body CreatePee
 	if relay.ServerPublicKey == nil {
 		return PeerCredentials{}, conflict("Relay has not reported its server public key")
 	}
+	if body.ExpectedEndpoint != "" && relay.PublicEndpoint != body.ExpectedEndpoint {
+		return PeerCredentials{}, conflict("Relay endpoint changed")
+	}
 	if !autoName {
 		var duplicate bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM wireguard_peers WHERE relay_id=$1::uuid AND lower(name)=lower($2))`, relayID, name).Scan(&duplicate); err != nil {
@@ -539,7 +542,12 @@ func (s *Service) CreatePeer(ctx context.Context, relayID string, body CreatePee
 	if err != nil {
 		return PeerCredentials{}, err
 	}
-	rows, err := tx.Query(ctx, `SELECT assigned_ip,name FROM wireguard_peers WHERE relay_id=$1::uuid`, relayID)
+	// Import names must also be unique across this user's other relays.
+	// Addresses, however, only have to be unique within the selected relay.
+	rows, err := tx.Query(ctx, `SELECT assigned_ip,name FROM wireguard_peers WHERE relay_id=$1::uuid
+ UNION ALL
+ SELECT '',p.name FROM wireguard_peers p JOIN wireguard_vpn_bot_peer_owners o ON o.peer_id=p.id
+ WHERE $2::bigint>0 AND o.telegram_user_id=$2 AND p.relay_id<>$1::uuid`, relayID, body.AutoNameOwnerID)
 	if err != nil {
 		return PeerCredentials{}, err
 	}

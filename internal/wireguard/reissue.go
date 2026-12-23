@@ -34,6 +34,15 @@ func (s *Service) reissuePeerCredentials(ctx context.Context, relayID, peerID st
 		if err := lockApprovedVPNBotOwnerTx(ctx, tx, telegramUserID, peerID); err != nil {
 			return PeerCredentials{}, err
 		}
+		var canIssue bool
+		if err := tx.QueryRow(ctx, `SELECT NOT o.premium OR u.premium_allowed
+ FROM wireguard_vpn_bot_peer_owners o JOIN wireguard_vpn_bot_users u USING(telegram_user_id)
+ WHERE o.peer_id=$1::uuid AND o.telegram_user_id=$2`, peerID, telegramUserID).Scan(&canIssue); err != nil {
+			return PeerCredentials{}, err
+		}
+		if !canIssue {
+			return PeerCredentials{}, conflict("VPN bot credential issuance is not allowed")
+		}
 	}
 	relay, err := scanRelay(tx.QueryRow(ctx, `SELECT `+relayColumns+` FROM wireguard_relays WHERE id=$1::uuid FOR UPDATE`, relayID), s.now())
 	if errors.Is(err, pgx.ErrNoRows) {
