@@ -793,10 +793,11 @@ func insertVPNBotPeer(t *testing.T, pool *pgxpool.Pool, userID int64, enabled bo
 func TestPremiumIssuanceAndRevocation(t *testing.T) {
 	pool, ctx := vpnBotTestPool(t)
 	id := time.Now().UnixNano() & 0x3fffffffffffffff
+	admin := id + 1
 	store := NewStore(pool)
 	t.Cleanup(func() {
-		_, _ = pool.Exec(ctx, `DELETE FROM wireguard_vpn_bot_audit_events WHERE target_telegram_user_id=$1`, id)
-		_, _ = pool.Exec(ctx, `DELETE FROM wireguard_vpn_bot_users WHERE telegram_user_id=$1`, id)
+		_, _ = pool.Exec(ctx, `DELETE FROM wireguard_vpn_bot_audit_events WHERE target_telegram_user_id IN ($1,$2)`, id, admin)
+		_, _ = pool.Exec(ctx, `DELETE FROM wireguard_vpn_bot_users WHERE telegram_user_id IN ($1,$2)`, id, admin)
 	})
 	identity := Identity{TelegramUserID: id, ChatID: id, DisplayName: "Demo"}
 	u, _, err := store.RequestAccess(ctx, identity)
@@ -846,7 +847,7 @@ func TestPremiumIssuanceAndRevocation(t *testing.T) {
 		}
 	}
 	bot := &fakeMessenger{}
-	service := NewService(Config{AdminUserIDs: []int64{7}, RelayID: relays[0].ID, PremiumHost: premium, LegacyHost: "legacy.example"}, store, wg, bot)
+	service := NewService(Config{AdminUserIDs: []int64{7, admin}, RelayID: relays[0].ID, PremiumHost: premium, LegacyHost: "legacy.example"}, store, wg, bot)
 	press := func(user int64, action string) {
 		t.Helper()
 		err := service.Dispatch(ctx, telegram.InboundMessage{ChatID: user, UserID: user, MessageID: 12, ChatType: "private", Username: "demo", Text: action, Callback: true})
@@ -858,14 +859,14 @@ func TestPremiumIssuanceAndRevocation(t *testing.T) {
 	hidden := func() {
 		t.Helper()
 		for _, s := range []string{strings.Join(bot.messages, " "), strings.Join(bot.buttons, " "), bot.fileContent, bot.photoCaption, bot.fileCaption, fmt.Sprint(bot.edits)} {
-			for _, word := range []string{"premium", "преми", "обычный", relays[2].ID, relays[3].ID} {
+			for _, word := range []string{"premium", "преми", "яндекс", "cloud", "обычный", relays[2].ID, relays[3].ID} {
 				if strings.Contains(strings.ToLower(s), word) {
 					t.Fatalf("restricted menu leaked %s", word)
 				}
 			}
 		}
 	}
-	for _, action := range []string{"/start", "/help", "/tunnels", "vpn:create", createRelayCallback(relays[2]), createRelayCallback(relays[3]), adminDecisionCallback("grant", id, StatusApproved, u.AccessRevision)} {
+	for _, action := range []string{"/start", "/help", "/tunnels", "vpn:create", "vpn:admin:self", "vpn:admin:users", createRelayCallback(relays[2]), createRelayCallback(relays[3]), adminDecisionCallback("grant", id, StatusApproved, u.AccessRevision)} {
 		press(id, action)
 	}
 	hidden()
@@ -893,19 +894,55 @@ func TestPremiumIssuanceAndRevocation(t *testing.T) {
 	if !strings.Contains(bot.fileContent, "Endpoint = legacy.example:51820") || bot.photos != 2 || bot.documents != 2 {
 		t.Fatal("legacy delivery failed")
 	}
+	press(admin, "/start")
+	home := last()
+	press(admin, buttonCallback(t, home, "Мой доступ к Яндекс Cloud"))
+	selfGrant := buttonCallback(t, last(), "Разрешить Яндекс Cloud")
+	press(admin, selfGrant)
+	card := bot.edits[len(bot.edits)-1].buttons
+	selfRevoke := buttonCallback(t, card, "Запретить Яндекс Cloud")
+	press(admin, buttonCallback(t, card, "➕ Новый туннель"))
+	press(admin, buttonCallback(t, last(), "WireGuard · Яндекс Cloud"))
+	if !strings.Contains(bot.fileContent, "Endpoint = "+relays[2].PublicEndpoint+"\n") || bot.documents != 3 || bot.photos != 3 {
+		t.Fatal("administrator did not get their own Yandex profile")
+	}
+	press(admin, "/tunnels")
+	if buttonCallback(t, last(), "➕ Новый туннель") != "vpn:create" {
+		t.Fatal("administrator cannot add a second device")
+	}
+	press(7, "vpn:admin:users")
+	if !strings.Contains(last(), "☑ Яндекс Cloud") {
+		t.Fatal("granted access missing from user list")
+	}
+	press(7, selfRevoke)
+	if a, err := store.User(ctx, admin); err != nil || !a.PremiumAllowed {
+		t.Fatal("another admin revoked personal access", err)
+	}
+	press(admin, selfRevoke)
+	press(admin, selfGrant)
+	press(admin, "vpn:create")
+	if strings.Contains(last(), relays[2].ID) || buttonCallback(t, last(), "Мой доступ к Яндекс Cloud") != "vpn:admin:self" {
+		t.Fatal("stale grant restored self access or access shortcut missing")
+	}
+	*bot = fakeMessenger{}
+	press(7, "/start")
+	press(7, buttonCallback(t, last(), "Все пользователи"))
+	if !strings.Contains(last(), fmt.Sprintf(":vpn:admin:user:%d", id)) {
+		t.Fatal("approved user missing from admin list")
+	}
 	press(7, fmt.Sprintf("vpn:admin:user:%d", id))
-	grant := buttonCallback(t, last(), "Разрешить Premium")
+	grant := buttonCallback(t, last(), "Разрешить Яндекс Cloud")
 	press(7, grant)
-	revoke := buttonCallback(t, bot.edits[len(bot.edits)-1].buttons, "Запретить Premium")
+	revoke := buttonCallback(t, bot.edits[len(bot.edits)-1].buttons, "Запретить Яндекс Cloud")
 	for _, r := range relays[2:] {
 		press(id, "vpn:create")
-		press(id, buttonCallback(t, last(), protocolLabel(r.Protocol)+" · Premium"))
+		press(id, buttonCallback(t, last(), protocolLabel(r.Protocol)+" · Яндекс Cloud"))
 		if !strings.Contains(bot.fileContent, "Endpoint = "+r.PublicEndpoint+"\n") {
 			t.Fatal("wrong endpoint")
 		}
 	}
 	premiumFileName := bot.fileName
-	if bot.photos != 4 || bot.documents != 4 {
+	if bot.photos != 2 || bot.documents != 2 {
 		t.Fatal("missing premium delivery")
 	}
 	owners, err := store.OwnedPeers(ctx, id)
@@ -913,7 +950,7 @@ func TestPremiumIssuanceAndRevocation(t *testing.T) {
 		t.Fatal("tier not persisted", err)
 	}
 	press(id, "vpn:list")
-	if strings.Count(last(), "Premium") != 2 {
+	if strings.Count(last(), "Яндекс Cloud") != 2 {
 		t.Fatal("missing device labels")
 	}
 	press(7, revoke)

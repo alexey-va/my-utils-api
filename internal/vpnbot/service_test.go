@@ -455,7 +455,10 @@ func TestAdminStartOpensAdminMenuWithoutCreatingApplication(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	openButton(home, "Заявки и пользователи")
+	if strings.Contains(home, "vpn:admin:self") || buttonCallback(t, home, "Все пользователи") != "vpn:admin:users" {
+		t.Fatalf("unexpected admin menu without a premium host: %q", home)
+	}
+	openButton(home, "Новые заявки")
 	if !strings.Contains(bot.messages[1], "Пока никто не ждёт одобрения") {
 		t.Fatalf("pending requests=%q", bot.messages[1])
 	}

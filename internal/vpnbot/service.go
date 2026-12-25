@@ -415,10 +415,15 @@ func (s *Service) sendTunnelList(ctx context.Context, user User) error {
 			rows = append(rows, fmt.Sprintf("%s · %s:vpn:peer:%s", buttonText(peer.Name), profileLabel(ownership.Protocol, ownership.Premium && user.PremiumAllowed), peer.ID))
 		}
 	}
+	if s.admins[user.TelegramUserID] || len(owned) < user.PeerLimit {
+		rows = append(rows, "➕ Новый туннель:vpn:create")
+	}
 	rows = append(rows, "Главное меню:vpn:home")
 	_, err = s.bot.SendHTMLMessage(ctx, user.ChatID, fmt.Sprintf("<b>Мои устройства</b>\nТуннелей: <code>%s</code>", s.tunnelCountLabel(user, len(owned))), strings.Join(rows, ";"))
 	return err
 }
+
+const selfAccessButton = "Мой доступ к Яндекс Cloud:vpn:admin:self"
 
 func (s *Service) createTunnel(ctx context.Context, user User, callback string) error {
 	owned, err := s.store.OwnedPeers(ctx, user.TelegramUserID)
@@ -454,7 +459,8 @@ func (s *Service) createTunnel(ctx context.Context, user User, callback string) 
 			options = append(options, extra...)
 		}
 	}
-	if callback == "vpn:create" && len(options) == 1 && !ambiguous && !s.isPremium(options[0]) {
+	showSelfAccess := s.admins[user.TelegramUserID] && s.config.PremiumHost != "" && !user.PremiumAllowed
+	if !showSelfAccess && callback == "vpn:create" && len(options) == 1 && !ambiguous && !s.isPremium(options[0]) {
 		return s.createTunnelOnRelay(ctx, user, options[0])
 	}
 	if callback != "vpn:create" {
@@ -479,6 +485,9 @@ func (s *Service) createTunnel(ctx context.Context, user User, callback string) 
 	for _, relay := range options {
 		rows = append(rows, profileLabel(relay.Protocol, s.isPremium(relay))+":"+createRelayCallback(relay))
 	}
+	if showSelfAccess {
+		rows = append(rows, selfAccessButton)
+	}
 	rows = append(rows, "Отмена:vpn:home")
 	_, err = s.bot.SendHTMLMessage(ctx, user.ChatID, prompt, strings.Join(rows, ";"))
 	return err
@@ -491,7 +500,7 @@ func (s *Service) isPremium(relay wireguard.Relay) bool {
 func profileLabel(protocol string, premium bool) string {
 	label := protocolLabel(protocol)
 	if premium {
-		label += " · Premium"
+		label += " · Яндекс Cloud"
 	}
 	return label
 }
@@ -1023,8 +1032,18 @@ func (s *Service) dispatchAdmin(ctx context.Context, message telegram.InboundMes
 			return err
 		}
 		title := fmt.Sprintf("<b>VPN · меню администратора</b>\nМои туннели: <code>%d · без лимита</code>", len(owned))
-		_, err = s.bot.SendHTMLMessage(ctx, message.ChatID, title, "➕ Новый туннель:vpn:create;Мои устройства:vpn:list;Заявки и пользователи:vpn:admin:pending;Справка и проверка:vpn:admin:more")
+		rows := []string{"➕ Новый туннель:vpn:create", "Мои устройства:vpn:list"}
+		if s.config.PremiumHost != "" {
+			rows = append(rows, selfAccessButton)
+		}
+		rows = append(rows, "Все пользователи:vpn:admin:users,Новые заявки:vpn:admin:pending", "Справка и проверка:vpn:admin:more")
+		_, err = s.bot.SendHTMLMessage(ctx, message.ChatID, title, strings.Join(rows, ";"))
 		return err
+	case text == "vpn:admin:self" && message.Callback && s.config.PremiumHost != "":
+		if _, err := s.store.EnsureAdmin(ctx, identityFrom(message)); err != nil {
+			return err
+		}
+		return s.sendAdminUser(ctx, message.ChatID, 0, message.UserID)
 	case text == "vpn:admin:more":
 		_, err := s.bot.SendHTMLMessage(ctx, message.ChatID, "<b>Справка и проверка</b>", "Как подключить VPN:vpn:help;Проверить как новичок:vpn:admin:preview;Главное меню:vpn:admin:home")
 		return err
@@ -1104,6 +1123,9 @@ func (s *Service) sendAdminUsers(ctx context.Context, chatID int64, pendingOnly 
 			continue
 		}
 		label := fmt.Sprintf("%s · %s", buttonText(displayName(user.Identity)), statusLabel(user.Status))
+		if user.Status == StatusApproved && user.PremiumAllowed && s.config.PremiumHost != "" {
+			label = "☑ Яндекс Cloud · " + label
+		}
 		rows = append(rows, fmt.Sprintf("%s:vpn:admin:user:%d", label, user.TelegramUserID))
 	}
 	count := len(rows)
@@ -1138,11 +1160,14 @@ func (s *Service) sendAdminUser(ctx context.Context, chatID int64, messageID int
 	text := fmt.Sprintf("<b>%s</b>\nID: <code>%d</code>\nСтатус: <code>%s</code>\nТуннели: <code>%s</code>", userLabel(user), user.TelegramUserID, statusLabel(user.Status), s.tunnelCountLabel(user, len(owned)))
 	rows := []string{}
 	if user.Status == StatusApproved && s.config.PremiumHost != "" && (!s.admins[userID] || userID == chatID) {
-		action, label, state := "grant", "Разрешить Premium", "нет"
+		action, label, state := "grant", "Разрешить Яндекс Cloud", "выкл."
 		if user.PremiumAllowed {
-			action, label, state = "revoke", "Запретить Premium", "да"
+			action, label, state = "revoke", "Запретить Яндекс Cloud", "вкл."
 		}
-		text += "\nВыдача Premium: <code>" + state + "</code>"
+		text += "\nЯндекс Cloud (Premium) · <b>" + state + "</b>\nМожно создавать туннели и получать ключи, пока доступ включён. Если его отключить, установленные туннели продолжат работать."
+		if userID == chatID && user.PremiumAllowed {
+			rows = append(rows, "➕ Новый туннель:vpn:create")
+		}
 		rows = append(rows, label+":"+adminDecisionCallback(action, userID, user.Status, user.AccessRevision))
 	}
 	if !s.admins[userID] {
@@ -1161,7 +1186,7 @@ func (s *Service) sendAdminUser(ctx context.Context, chatID int64, messageID int
 			adminLimitCallback(userID, 3, user.AccessRevision),
 			adminLimitCallback(userID, 5, user.AccessRevision)))
 	}
-	rows = append(rows, "Все пользователи:vpn:admin:users")
+	rows = append(rows, "Все пользователи:vpn:admin:users", "Главное меню:vpn:admin:home")
 	if messageID > 0 {
 		return s.bot.EditHTMLMessageWithButtons(ctx, chatID, messageID, text, strings.Join(rows, ";"))
 	}

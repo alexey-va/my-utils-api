@@ -167,9 +167,14 @@ OpenRouter, the workout agent, or free-text tool selection.
   manage only their own tunnels, download a `.conf` or QR code, and view 30-day traffic totals.
   The bot uses names such as `username_1_wg` and `username_1_awg` for newly
   issued tunnels and `.conf` files, within the Android tunnel name length limit.
-- Under “Заявки и пользователи” → “Все пользователи”, an admin can toggle
-  “Разрешить Premium” for an approved account, including their own. The default
-  is off. Only allowed users see the two extra protocol choices. All profiles
+- From `/start`, admins can open “Мой доступ к Яндекс Cloud” even before
+  creating their first device. “Разрешить Яндекс Cloud” enables issuance.
+  Tap “➕ Новый туннель” and select “WireGuard · Яндекс Cloud” or
+  “AmneziaWG · Яндекс Cloud”. “Запретить Яндекс Cloud” revokes issuance.
+- To manage another approved user, open “Все пользователи” and select
+  their card. The list marks granted accounts with “☑ Яндекс Cloud”.
+  Access defaults to off, including for admins. Only allowed users see
+  the two extra protocol choices. All profiles
   share the existing account limit. The premium host must have exactly one
   initialized WireGuard relay and at most one matching AmneziaWG relay.
 - Removing permission blocks new Premium profiles, downloads and key rotation.
