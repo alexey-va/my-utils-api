@@ -11,55 +11,65 @@ import (
 
 var errServiceActAlreadyStored = errors.New("service act already stored")
 
-// MonthlyActPDFReference returns the saved PDF explicitly assigned to this service month.
-func (invoice Invoice) MonthlyActPDFReference(period string) (Document, bool) {
+// Originals belong to their billing period even for a partial month. Other
+// months must be fully covered by the same issued invoice.
+func (invoice Invoice) AppliesToMonth(period string) bool {
 	start, end, err := periodDates(period)
-	if err != nil || !invoice.IsCurrent || !confirmedInvoice(invoice) || invoice.PeriodStart > start || invoice.PeriodEnd < end {
-		return Document{}, false
-	}
-	for _, document := range invoice.Documents {
-		if document.Kind == "act" && document.MIMEType == "application/pdf" && document.ActPeriod == period {
-			return document, true
-		}
-	}
-	return Document{}, false
+	return err == nil && invoice.IsCurrent && confirmedInvoice(invoice) &&
+		(invoice.Period == period || invoice.PeriodStart <= start && invoice.PeriodEnd >= end)
 }
 
-func (s *Service) ServiceActPDF(ctx context.Context, owner, partyID, templateID, period string) (File, error) {
+// An explicit monthly attachment takes precedence over a previously generated act.
+func (invoice Invoice) MonthlyActPDFReference(period string) (Document, bool) {
+	if !invoice.AppliesToMonth(period) {
+		return Document{}, false
+	}
+	var fallback Document
+	for _, document := range invoice.Documents {
+		if document.Kind != "act" || document.MIMEType != "application/pdf" {
+			continue
+		}
+		if document.ActPeriod == period {
+			return document, true
+		}
+		if document.ActPeriod == "" && invoice.Period == period &&
+			(fallback.ID == "" || fallback.GeneratedServiceAct) {
+			fallback = document
+		}
+	}
+	return fallback, fallback.ID != ""
+}
+
+func (s *Service) ServiceActPDF(ctx context.Context, owner, invoiceID, period string) (File, error) {
 	if _, _, err := periodDates(period); err != nil {
 		return File{}, err
 	}
 	var file File
 	err := s.mutate(ctx, owner, func(current *state, tx pgx.Tx) error {
-		party, ok := findParty(*current, partyID)
-		if !ok {
-			return missing("Плательщик не найден")
-		}
 		var invoice *Invoice
 		for i := range current.Invoices {
 			candidate := &current.Invoices[i]
-			if !candidate.IsCurrent || candidate.CounterpartyID != partyID || candidate.TemplateID != templateID {
-				continue
-			}
-			if document, ok := candidate.MonthlyActPDFReference(period); ok {
-				file.Document = document
-				return errServiceActAlreadyStored
-			}
-			if candidate.Period == period {
+			if candidate.ID == invoiceID && candidate.AppliesToMonth(period) {
 				invoice = candidate
+				break
 			}
 		}
 		if invoice == nil {
 			return missing("Счёт за указанный период не найден")
 		}
-		for _, document := range invoice.Documents {
-			if document.Kind == "act" && document.MIMEType == "application/pdf" && document.ActPeriod == "" {
-				file.Document = document
-				return errServiceActAlreadyStored
-			}
+		if document, ok := invoice.MonthlyActPDFReference(period); ok {
+			file.Document = document
+			return errServiceActAlreadyStored
+		}
+		if invoice.Period != period {
+			return missing("Месячный акт не найден")
+		}
+		party, ok := findParty(*current, invoice.CounterpartyID)
+		if !ok {
+			return missing("Плательщик не найден")
 		}
 		today := s.now().In(s.calendarZone).Format(time.DateOnly)
-		if invoice.PeriodEnd > today || !confirmedInvoice(*invoice) {
+		if invoice.PeriodEnd > today || party.Inactive {
 			return conflict("Проверьте период и статус счёта")
 		}
 		data, err := renderBillingPDF(current.Seller, party, *invoice, true)

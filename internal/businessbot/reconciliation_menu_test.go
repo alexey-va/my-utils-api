@@ -170,8 +170,9 @@ func TestReconciliationGroupMenuOnlyGeneratesTheConfirmedScope(t *testing.T) {
 			if len(service.generated) != 0 || sender.pdfs != 0 {
 				t.Fatal("PDF generated before confirmation")
 			}
-			if !strings.Contains(sender.messages[len(sender.messages)-1].text, test.name) {
-				t.Fatal("confirmation did not show the selected scope")
+			preview := sender.messages[len(sender.messages)-1].text
+			if preview != "Акт сверки · PDF без подписи\n"+test.name+"\n01.09.2026 — 31.10.2026 включительно" {
+				t.Fatalf("unexpected reconciliation scope or period: %q", preview)
 			}
 			// Membership order may change between workspace reads.
 			slices.Reverse(service.workspace.TenantGroups[0].CounterpartyIDs)
@@ -236,7 +237,9 @@ func TestReconciliationButtonShowsWorkspacePartiesAndDeliversOnlyAfterConfirmati
 	// No Assistant is installed here: the entire button flow must work without an LLM.
 	bot := NewTelegram("workspace-owner", 42, func(context.Context) bool { return true }, sender, service, nil)
 
-	dispatchReconciliationMenu(t, bot, "reconciliation", true, 100)
+	dispatchReconciliationMenu(t, bot, "/menu", false, 100)
+	sender.assertLabels("Счёт", "Акт услуг", "Акт сверки", "Расчёты", "Обсудить договор")
+	pressReconciliationMenu(t, bot, sender, "Акт сверки")
 	sender.button("Бета")
 	pressReconciliationMenu(t, bot, sender, "Альфа")
 	pressReconciliationMenu(t, bot, sender, "Прошлый месяц")
@@ -253,7 +256,7 @@ func TestReconciliationButtonShowsWorkspacePartiesAndDeliversOnlyAfterConfirmati
 	if len(service.generated) != 1 || service.generated[0] != want || sender.pdfs != 1 {
 		t.Fatalf("generated %#v, sent %d PDF(s), wanted one generation %#v", service.generated, sender.pdfs, want)
 	}
-	if sender.caption != "Полная банковская выписка не подтверждена." {
+	if sender.caption != "🟡 Полная банковская выписка не подтверждена." {
 		t.Fatalf("owner did not receive the reconciliation warning with the PDF: %q", sender.caption)
 	}
 	if len(service.reads) == 0 {
@@ -279,6 +282,9 @@ func TestReconciliationMenuValidatesCustomRangeAndAllowsCancellation(t *testing.
 	dispatchReconciliationMenu(t, bot, "2026-10-31 2026-09-01", false, 101)
 	if len(service.generated) != 0 {
 		t.Fatal("invalid range generated a PDF")
+	}
+	if got := sender.messages[len(sender.messages)-1].text; !strings.Contains(got, "🟡 Дата начала позже даты окончания.\nНапример, ") {
+		t.Fatalf("missing correction and date example: %q", got)
 	}
 	dispatchReconciliationMenu(t, bot, "2026-09-01 2026-10-31", false, 102)
 	confirm, id := sender.button("Сформировать PDF")
@@ -311,5 +317,28 @@ func TestReconciliationMenuPagesCounterpartiesAndRejectsOldButtons(t *testing.T)
 	pressReconciliationMenu(t, bot, sender, "Сформировать PDF")
 	if len(service.generated) != 1 || service.generated[0][1] != "party-9" {
 		t.Fatalf("wanted a PDF only for the current page selection, got %#v", service.generated)
+	}
+}
+
+func TestBalanceButtonUsesWholeLedgerWithoutAModel(t *testing.T) {
+	w := assistantFixture()
+	w.Summary.UnallocatedMinor, w.Summary.AdvanceMinor = 2050, 2000
+	w.Bank = business.Bank{Connected: true, CoverageStart: "2026-09-01", CoverageEnd: "2026-09-30"}
+	service := &reconciliationMenuService{workspace: w}
+	sender := &reconciliationMenuSender{t: t}
+	bot := NewTelegram("workspace-owner", 42, func(context.Context) bool { return true }, sender, service, nil)
+	dispatchReconciliationMenu(t, bot, "/menu", false, 1)
+	pressReconciliationMenu(t, bot, sender, "Расчёты")
+	if len(service.reads) != 1 || service.reads[0] != [3]string{"workspace-owner", "all", ""} || len(sender.messages) != 2 {
+		t.Fatal("balance button must read the owner's all-period ledger once")
+	}
+	text := sender.messages[1].text
+	for _, want := range []string{"все периоды", "Остаток по счетам 113,45 ₽", "Зачтено 10,00 ₽ из 123,45 ₽", "Аванс 20,00 ₽", "Требует сверки 0,50 ₽", "Выписка устарела"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %q in %q", want, text)
+		}
+	}
+	if strings.Count(text, "🟡") != 1 || strings.Contains(text, "fixture-private") {
+		t.Fatalf("misleading status or private data in %q", text)
 	}
 }

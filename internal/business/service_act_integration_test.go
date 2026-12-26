@@ -48,7 +48,7 @@ func TestBusinessServiceActPersistsOnceAndPreservesImports(t *testing.T) {
 			for i := range acts {
 				concurrent.Go(func() {
 					<-start
-					acts[i], actErrors[i] = s.ServiceActPDF(ctx, owner, "payer-one", "rent", "2026-09")
+					acts[i], actErrors[i] = s.ServiceActPDF(ctx, owner, "current", "2026-09")
 				})
 			}
 			close(start)
@@ -81,7 +81,7 @@ func TestBusinessServiceActPersistsOnceAndPreservesImports(t *testing.T) {
 			if err != nil || result.DocumentCount != wantFiles || result.InvoiceCount != before.InvoiceCount {
 				t.Fatalf("reimport originals = %+v, %v", result, err)
 			}
-			again, err := s.ServiceActPDF(ctx, owner, "payer-one", "rent", "2026-09")
+			again, err := s.ServiceActPDF(ctx, owner, "current", "2026-09")
 			if err != nil || again.Document != act.Document || !bytes.Equal(again.Data, act.Data) {
 				t.Fatalf("retry after seller change = %+v, %v", again.Document, err)
 			}
@@ -128,7 +128,7 @@ func TestBusinessServiceActRejectsIdenticalMonthlyPDFOnAnotherInvoice(t *testing
 	if _, err := s.Import(ctx, owner, request); err != nil {
 		t.Fatal(err)
 	}
-	_, err = s.ServiceActPDF(ctx, owner, invoice.CounterpartyID, invoice.TemplateID, invoice.Period)
+	_, err = s.ServiceActPDF(ctx, owner, invoice.ID, invoice.Period)
 	requireStatus(t, err, http.StatusConflict)
 	view, err := s.Workspace(ctx, owner, "all", "")
 	if err != nil || len(view.Invoices) != 2 || len(view.Invoices[0].Documents) != 1 || len(view.Invoices[1].Documents) != 2 {

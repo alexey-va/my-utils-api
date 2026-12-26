@@ -3,6 +3,7 @@ package business
 import (
 	"context"
 	"net/mail"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -55,6 +56,12 @@ func (s *Service) CreateInvoice(ctx context.Context, owner string, request Creat
 		}
 		if template == nil {
 			return missing("Шаблон не найден")
+		}
+		// Check the confirmed terms under the same row lock as the write.
+		// The web editor, unlike the bot, permits explicit custom line items.
+		if request.ConfirmedTemplateLabel != "" && (party.Inactive || request.ConfirmedTemplateLabel != template.Label ||
+			request.Basis == nil || *request.Basis != template.Basis || !slices.Equal(request.Items, template.Items)) {
+			return conflict("Условия счёта изменились. Подготовьте его заново.")
 		}
 		for _, invoice := range current.Invoices {
 			if invoice.IsCurrent && invoice.CounterpartyID == party.ID && invoice.TemplateID == template.ID && invoice.Period == request.Period {

@@ -1,6 +1,7 @@
 package businessbot
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -169,10 +170,10 @@ func (n *Notifications) sendNewPayments(ctx context.Context, checkpoint map[stri
 	for i := len(workspace.Payments) - 1; i >= 0; i-- {
 		payment := workspace.Payments[i]
 		field := paymentFieldPrefix + payment.ID
-		if !externalReceipt(payment, workspace.Seller.INN) || payment.Date < baseline || checkpoint[field] != "" {
+		if !payment.BankConfirmed || !externalReceipt(payment, workspace.Seller.INN) || payment.Date < baseline || payment.Date > now.Format(time.DateOnly) || checkpoint[field] != "" {
 			continue
 		}
-		payer := parties[payment.CounterpartyID]
+		payer := notificationLabel(parties[payment.CounterpartyID].Name)
 		if payer == "" {
 			payer = notificationLabel(payment.CounterpartyName)
 		}
@@ -190,17 +191,30 @@ func externalReceipt(payment business.PaymentView, sellerINN string) bool {
 
 func paymentNotice(payment business.PaymentView, payer string) string {
 	if payer == "" {
-		payer = "плательщик не указан"
+		payer = "Плательщик не указан"
 	}
-	text := fmt.Sprintf("Новое поступление в Точке\n%s · %s · %s", payment.Date, notificationAmount(payment.AmountMinor), payer)
+	review := payment.AmountMinor - payment.AllocatedMinor - payment.AdvanceMinor
+	status := "🟢"
+	if review > 0 {
+		status = "🟡"
+	}
+	text := status + " Поступило " + notificationAmount(payment.AmountMinor) + "\n" + payer + " · " + displayDate(payment.Date)
+	switch {
+	case payment.AllocatedMinor == payment.AmountMinor:
+		return text + "\nВсё зачтено по счетам."
+	case payment.AdvanceMinor == payment.AmountMinor:
+		return text + "\nВся сумма — аванс."
+	case review == payment.AmountMinor:
+		return text + "\nПроверьте назначение платежа."
+	}
 	if payment.AllocatedMinor > 0 {
-		text += "\nСопоставлено со счетами " + notificationAmount(payment.AllocatedMinor) + "."
+		text += "\nЗачтено по счетам " + notificationAmount(payment.AllocatedMinor)
 	}
 	if payment.AdvanceMinor > 0 {
-		text += "\nАванс " + notificationAmount(payment.AdvanceMinor) + "."
+		text += "\nАванс " + notificationAmount(payment.AdvanceMinor)
 	}
-	if payment.AllocatedMinor+payment.AdvanceMinor < payment.AmountMinor {
-		text += "\nПроверьте назначение или распределение платежа."
+	if review > 0 {
+		text += "\nТребует сверки " + notificationAmount(review)
 	}
 	return text
 }
@@ -273,79 +287,106 @@ func (n *Notifications) deliver(ctx context.Context, message string, fields ...a
 }
 
 func weeklyReportPages(workspace business.Workspace, now time.Time, syncFailed bool) []string {
-	title := "Сверка счетов на " + now.Format("02.01.2006")
-	lines := []string{}
+	title := "Счета на " + now.Format("02.01.2006")
+	coverage, warning := notificationCoverage(workspace.Bank, now, syncFailed)
+	review := workspace.Summary.UnallocatedMinor - workspace.Summary.AdvanceMinor
 	parties := notificationPayers(workspace)
+	var open []business.InvoiceView
 	for _, invoice := range workspace.Invoices {
-		if !invoice.IsCurrent || invoice.OutstandingMinor <= 0 {
-			continue
+		if invoice.IsCurrent && invoice.OutstandingMinor > 0 {
+			open = append(open, invoice)
 		}
-		payer := parties[invoice.CounterpartyID]
-		if payer == "" {
-			payer = "плательщик не указан"
-		}
+	}
+	sort.Slice(open, func(i, j int) bool {
+		a, b := open[i], open[j]
+		return cmp.Or(strings.Compare(parties[a.CounterpartyID].Name, parties[b.CounterpartyID].Name),
+			strings.Compare(a.CounterpartyID, b.CounterpartyID), strings.Compare(a.TemplateID, b.TemplateID),
+			strings.Compare(a.Period, b.Period), strings.Compare(a.Number, b.Number)) < 0
+	})
+	first := title
+	if len(open) == 0 {
+		first += "\nПо реестру открытых счетов нет."
+	} else {
+		first += "\nОстаток по счетам " + notificationAmount(workspace.Summary.OutstandingMinor)
+	}
+	if review > 0 {
+		first += "\nПроверьте поступления на " + notificationAmount(review)
+	} else if !warning && len(open) > 0 && !workspace.Summary.ReconciliationComplete {
+		first += "\nСверка не завершена."
+	}
+	if warning || review > 0 || len(open) > 0 && !workspace.Summary.ReconciliationComplete {
+		first = "🟡 " + first
+	}
+	pages := []string{first + "\n" + coverage}
+	for i, invoice := range open {
 		state := "платёж не сопоставлен"
 		switch {
 		case invoice.Provider == "tochka" && (invoice.ProviderState == "pending" || invoice.ProviderState == "unknown" || invoice.ProviderState == "rejected"):
-			state = "выставление требует проверки"
+			state = "проверьте выставление"
 		case invoice.Status == "partial":
 			state = "частичная оплата"
 		case invoice.Status == "unreviewed":
-			state = "период выписки покрыт не полностью"
+			state = "неполная выписка"
 		}
-		lines = append(lines, fmt.Sprintf("• %s · %s · №%s · %s — %s",
-			invoice.Period, payer, notificationLabel(invoice.Number), notificationAmount(invoice.OutstandingMinor), state))
-	}
-	sort.Strings(lines)
-	first := title + "\n" + notificationCoverage(workspace.Bank, now, syncFailed)
-	if len(lines) == 0 {
-		return []string{first + "\n\nПо данным сверки открытых счетов нет."}
-	}
-	first += "\n\nОстатки по сопоставленным платежам"
-	if workspace.Summary.UnallocatedMinor > workspace.Summary.AdvanceMinor {
-		first += "\nЕсть платежи, требующие сверки."
-	}
-	pages := []string{first}
-	for _, line := range lines {
+		line := fmt.Sprintf("\n№%s · %s · %s · %s", notificationLabel(invoice.Number),
+			displayDate(invoice.Period), notificationAmount(invoice.OutstandingMinor), state)
 		last := len(pages) - 1
-		page := pages[last] + "\n" + line
-		if len(page) > maxReportPageBytes {
-			pages = append(pages, title+" · продолжение\n"+line)
-			continue
+		header := ""
+		if i == 0 || open[i-1].CounterpartyID != invoice.CounterpartyID || open[i-1].TemplateID != invoice.TemplateID {
+			header = "\n\n" + reportPayer(parties[invoice.CounterpartyID], invoice.TemplateID)
 		}
-		pages[last] = page
+		if len(pages[last])+len(header)+len(line) > maxReportPageBytes {
+			pages = append(pages, title+" · продолжение\n\n"+reportPayer(parties[invoice.CounterpartyID], invoice.TemplateID)+line)
+		} else {
+			pages[last] += header + line
+		}
 	}
 	return pages
 }
 
-func notificationCoverage(bank business.Bank, now time.Time, syncFailed bool) string {
-	lines := []string{}
-	switch {
-	case bank.CoverageStart != "" && bank.CoverageEnd != "":
-		lines = append(lines, fmt.Sprintf("Выписка Точки · %s — %s.", bank.CoverageStart, bank.CoverageEnd))
-	default:
-		lines = append(lines, "Подтверждённого периода выписки Точки пока нет.")
+func reportPayer(party business.CounterpartyView, templateID string) string {
+	name := notificationLabel(party.Name)
+	if name == "" {
+		name = "Плательщик не указан"
 	}
-	if lastSync, err := time.Parse(time.RFC3339, bank.LastSyncedAt); err == nil {
-		lines = append(lines, "Последнее обновление "+lastSync.In(notificationZone).Format("02.01.2006 15:04")+" МСК.")
+	for _, template := range party.Templates {
+		if template.ID == templateID && template.Label != "" {
+			return name + " · " + notificationLabel(template.Label)
+		}
 	}
-	switch {
-	case !bank.Connected:
-		lines = append(lines, "Банк отключён.")
-	case bank.Error != "":
-		lines = append(lines, notificationLabel(bank.Error))
-	case syncFailed:
-		lines = append(lines, "Обновление выписки завершилось ошибкой.")
-	case bank.CoverageEnd != "" && bank.CoverageEnd < now.Format(time.DateOnly):
-		lines = append(lines, "Данные за дни после окончания выписки ещё не получены.")
-	}
-	return strings.Join(lines, "\n")
+	return name
 }
 
-func notificationPayers(workspace business.Workspace) map[string]string {
-	parties := make(map[string]string, len(workspace.Counterparties))
+func notificationCoverage(bank business.Bank, now time.Time, syncFailed bool) (string, bool) {
+	lines := []string{}
+	covered := bank.CoverageStart != "" && bank.CoverageEnd != ""
+	if covered {
+		lines = append(lines, "Точка · "+displayDate(bank.CoverageStart)+" — "+displayDate(bank.CoverageEnd))
+	} else {
+		lines = append(lines, "Период выписки не подтверждён.")
+	}
+	if lastSync, err := time.Parse(time.RFC3339, bank.LastSyncedAt); err == nil {
+		lines = append(lines, "Обновлено "+lastSync.In(notificationZone).Format("02.01.2006 15:04")+" МСК")
+	}
+	warning := ""
+	switch {
+	case !bank.Connected:
+		warning = "Банк отключён."
+	case bank.Error != "" || syncFailed:
+		warning = "Не удалось обновить выписку."
+	case bank.CoverageEnd != "" && bank.CoverageEnd < now.Format(time.DateOnly):
+		warning = "Выписка устарела."
+	}
+	if warning != "" {
+		lines = append(lines, warning)
+	}
+	return strings.Join(lines, "\n"), !covered || warning != ""
+}
+
+func notificationPayers(workspace business.Workspace) map[string]business.CounterpartyView {
+	parties := make(map[string]business.CounterpartyView, len(workspace.Counterparties))
 	for _, party := range workspace.Counterparties {
-		parties[party.ID] = notificationLabel(party.Name)
+		parties[party.ID] = party
 	}
 	return parties
 }

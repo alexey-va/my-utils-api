@@ -123,15 +123,19 @@ func TestBusinessImportMonthlyActOnCumulativeInvoice(t *testing.T) {
 	if !current.IsCurrent || current.Period != "2026-09" || len(current.Documents) != 2 || current.Documents[1].ActPeriod != "2026-11" {
 		t.Fatalf("current invoice period and attachments = %q %+v", current.Period, current.Documents)
 	}
-	monthlyAct, err := s.ServiceActPDF(ctx, owner, current.CounterpartyID, current.TemplateID, "2026-11")
+	monthlyAct, err := s.ServiceActPDF(ctx, owner, current.ID, "2026-11")
 	if err != nil || monthlyAct.Document != current.Documents[1] || string(monthlyAct.Data) != monthlyPDF {
 		t.Fatalf("monthly act download = %+v, %v", monthlyAct.Document, err)
 	}
-	_, err = s.ServiceActPDF(ctx, owner, current.CounterpartyID, current.TemplateID, "2026-10")
+	_, err = s.ServiceActPDF(ctx, owner, current.ID, "2026-10")
 	requireStatus(t, err, http.StatusNotFound)
-	act, err := s.ServiceActPDF(ctx, owner, current.CounterpartyID, current.TemplateID, current.Period)
+	act, err := s.ServiceActPDF(ctx, owner, current.ID, current.Period)
 	if err != nil || !act.GeneratedServiceAct || act.ID == reference.ID {
 		t.Fatalf("act for original invoice period = %+v, %v", act.Document, err)
+	}
+	again, err := s.ServiceActPDF(ctx, owner, current.ID, current.Period)
+	if err != nil || again.ID != act.ID || again.SHA256 != act.SHA256 {
+		t.Fatal("the original act must remain available alongside the monthly PDF", err)
 	}
 }
 
@@ -166,7 +170,7 @@ func TestBusinessImportUpdatesOnlyMonthlyActAttachments(t *testing.T) {
 	if err := s.UpdateInvoiceNotification(ctx, owner, "current", &InvoiceNotification{Channel: "email", Recipient: "recipient@example.invalid"}); err != nil {
 		t.Fatal(err)
 	}
-	generated, err := s.ServiceActPDF(ctx, owner, "payer-one", "rent", "2026-09")
+	generated, err := s.ServiceActPDF(ctx, owner, "current", "2026-09")
 	if err != nil || !generated.GeneratedServiceAct {
 		t.Fatalf("original generated act = %+v, %v", generated.Document, err)
 	}
@@ -1062,5 +1066,54 @@ func TestBusinessSyncCoverageDescribesOnlyLatestFullRetrieval(t *testing.T) {
 		if invoice.ID == unpaid.ID && invoice.Status != "unreviewed" {
 			t.Fatalf("old uncovered invoice status = %s", invoice.Status)
 		}
+	}
+}
+
+func TestBotInvoiceRechecksConfirmedTemplateInsideWrite(t *testing.T) {
+	s, owner := testService(t, nil)
+	ctx := context.Background()
+	if _, err := s.Import(ctx, owner, importFixture()); err != nil {
+		t.Fatal(err)
+	}
+	read := func() Workspace {
+		t.Helper()
+		w, err := s.Workspace(ctx, owner, "all", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	initial := read()
+	party := initial.Counterparties[0].Counterparty
+	template := party.Templates[0]
+	req := CreateInvoiceRequest{CounterpartyID: party.ID, TemplateID: template.ID, Period: "2026-10", IssueDate: "2026-10-01",
+		ConfirmedTemplateLabel: template.Label, Basis: &template.Basis, Items: slices.Clone(template.Items)}
+	party.Templates[0].Items[0].PriceMinor += 123
+	if _, err := s.Import(ctx, owner, ImportRequest{Counterparties: []Counterparty{party}}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.CreateInvoice(ctx, owner, req)
+	requireStatus(t, err, http.StatusConflict)
+	updated := read()
+	if len(updated.Invoices) != len(initial.Invoices) {
+		t.Fatal("stale confirmation wrote an invoice")
+	}
+	req.Items = updated.Counterparties[0].Templates[0].Items
+	wrongBasis := "Другое основание"
+	req.Basis = &wrongBasis
+	_, err = s.CreateInvoice(ctx, owner, req)
+	requireStatus(t, err, http.StatusConflict)
+	req.Basis = &template.Basis
+	if err := s.SetCounterpartyInactive(ctx, owner, party.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.CreateInvoice(ctx, owner, req)
+	requireStatus(t, err, http.StatusConflict)
+	if err := s.SetCounterpartyInactive(ctx, owner, party.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	created, err := s.CreateInvoice(ctx, owner, req)
+	if err != nil || created.AmountMinor != 10123 || len(read().Invoices) != len(initial.Invoices)+1 {
+		t.Fatalf("freshly confirmed invoice amount = %d, err = %v", created.AmountMinor, err)
 	}
 }

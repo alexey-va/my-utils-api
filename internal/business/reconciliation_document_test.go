@@ -60,6 +60,59 @@ func TestBusinessReconciliationUsesPostedDatesAndOneCharge(t *testing.T) {
 	}
 }
 
+func TestReconciliationUsesServiceDatesAndBankReferences(t *testing.T) {
+	s := reconciliationFixture()
+	s.Invoices[1].PeriodEnd = "2026-12-31"
+	s.Payments[0].Description = "Аренда по договору"
+	s.Payments = append(s.Payments, rentalPayment("third", "2026-10-25", 100, "Аренда по счёту № 2, без НДС"))
+	s.Allocations = append(s.Allocations, Allocation{ID: "d", InvoiceID: "october", PaymentID: "third", AmountMinor: 100})
+	r, err := buildReconciliation(s, "payer-one", "2026-09-01", "2026-10-31", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"Начисление за сентябрь 2026 по счёту № 1",
+		"Оплата по договору",
+		"Начисление за октябрь–декабрь 2026 по счёту № 2",
+		"Оплата по счёту № 1 от 01.09.2026",
+		"Оплата по счёту № 2",
+	}
+	if len(r.rows) != len(want) || r.rows[3].credit != 150000 || r.closing != 99900 {
+		t.Fatalf("one row per charge or payment, including split payments: %+v", r)
+	}
+	for i, label := range want {
+		if r.rows[i].description != label {
+			t.Errorf("row %d: %q, want %q", i, r.rows[i].description, label)
+		}
+	}
+}
+
+func TestReconciliationExcludesUnconfirmedChargesAndWarnsOwner(t *testing.T) {
+	s := reconciliationFixture()
+	s.Invoices[0].ProviderState = "unknown"
+	r, err := buildReconciliation(s, "payer-one", "2026-10-01", "2026-10-31", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.opening != -50000 || r.debit != 200000 || r.credit != 150000 || r.closing != 0 || len(r.notes) == 0 {
+		t.Fatalf("skip the unconfirmed charge, retain actual payments and warn: %+v", r)
+	}
+}
+
+func TestReconciliationIncludesContractOfPrepaidInvoice(t *testing.T) {
+	s := rentalState()
+	s.Invoices[1].Basis = "Договор аренды № 8"
+	s.Invoices[1].TemplateID = "second"
+	s.Payments = []Payment{rentalPayment("early", "2026-09-10", 1000, "Аренда")}
+	s.Allocations = []Allocation{{ID: "a", PaymentID: "early", InvoiceID: "october", AmountMinor: 1000}}
+	r, err := buildReconciliation(s, "payer-one", "2026-09-01", "2026-09-30", time.Now())
+	if err != nil || r.basis != "" || r.closing != 9000 || len(r.rows) != 2 ||
+		!strings.Contains(r.rows[0].description, "Договор аренды № 7") ||
+		!strings.Contains(r.rows[1].description, "Договор аренды № 8") {
+		t.Fatalf("prepayment was attributed to the wrong contract: %+v, %v", r.rows, err)
+	}
+}
+
 func TestBusinessReconciliationSeparatesHistoricalUnknownAndAdvance(t *testing.T) {
 	s := reconciliationFixture()
 	legacy := rentalPayment("legacy", "2026-10-03", 900000, "по сч №1 от 01.09.2026")
@@ -70,25 +123,29 @@ func TestBusinessReconciliationSeparatesHistoricalUnknownAndAdvance(t *testing.T
 	s.Payments = append(s.Payments, legacy, unknown, advance, own)
 	s.HistoricalPaymentIDs = []string{legacy.ID}
 	s.Coverage = []Coverage{{From: "2026-09-01", To: "2026-09-30"}, {From: "2026-10-15", To: "2026-10-31"}}
-	r, err := buildReconciliation(s, "payer-one", "2026-09-01", "2026-10-31", time.Now())
+	report, err := buildReconciliationReport(s, "payer-one", "2026-09-01", "2026-10-31", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.debit != 300000 || r.credit != 200000 || r.closing != 100000 || len(r.excluded) != 4 || len(r.notes) != 2 {
+	r := report.members[0]
+	if r.debit != 300000 || r.credit != 200000 || r.closing != 100000 || len(report.notes) != 4 {
 		t.Fatalf("excluded receipts changed settlement or lost warnings: %#v", r)
 	}
-	var excludedTotal int64
-	for _, entry := range r.excluded {
-		excludedTotal += entry.amount
-	}
-	if excludedTotal != legacy.AmountMinor+unknown.AmountMinor+advance.AmountMinor {
+	if r.excluded != (reconciliationExclusions{unallocated: 110000, advance: 20000, historical: legacy.AmountMinor}) ||
+		r.excluded.unallocated+r.excluded.advance != unknown.AmountMinor+advance.AmountMinor {
 		t.Fatal("excluded parts must exactly partition receipts; own transfers must be absent")
+	}
+	caption := strings.Join(report.notes, "\n")
+	for _, detail := range []string{"Выписка неполная", "1 100,00 ₽", "200,00 ₽", "9 000,00 ₽"} {
+		if !strings.Contains(caption, detail) {
+			t.Fatalf("missing private warning %q in %q", detail, caption)
+		}
 	}
 	other := fixtureParty()
 	other.ID, other.INN, other.Name = "other", "7701234500", "Другой контрагент"
 	s.Counterparties = append(s.Counterparties, other)
 	separate, err := buildReconciliation(s, "other", "2026-09-01", "2026-10-31", time.Now())
-	if err != nil || separate.debit != 0 || separate.credit != 0 || len(separate.rows) != 0 || len(separate.excluded) != 0 {
+	if err != nil || separate.debit != 0 || separate.credit != 0 || len(separate.rows) != 0 || separate.excluded != (reconciliationExclusions{}) {
 		t.Fatal("another counterparty leaked into the statement", err)
 	}
 }
@@ -121,10 +178,10 @@ func TestBusinessReconciliationCounterpartyAllocationsAndPriorUnresolvedCash(t *
 	s.Payments = append(s.Payments, rentalPayment("shared", "2026-10-21", 10000, "без ссылки на счёт"), rentalPayment("prior", "2026-09-20", 1000, "без ссылки на счёт"))
 	s.Allocations = append(s.Allocations, Allocation{ID: "shared-a", InvoiceID: "october", PaymentID: "shared", AmountMinor: 5000}, Allocation{ID: "shared-b", InvoiceID: "other-invoice", PaymentID: "shared", AmountMinor: 5000})
 	r, err := buildReconciliation(s, "payer-one", "2026-10-01", "2026-10-31", time.Now())
-	if err != nil || r.opening != 50000 || r.debit != 200000 || r.credit != 155000 || r.closing != 95000 || len(r.excluded) != 2 || len(r.notes) != 1 {
+	if err != nil || r.opening != 50000 || r.debit != 200000 || r.credit != 155000 || r.closing != 95000 {
 		t.Fatalf("wrong counterparty / prior receipt scope: %#v, %v", r, err)
 	}
-	if !strings.HasPrefix(r.excluded[0].description, "До начала периода.") || r.excluded[0].amount != 1000 || r.excluded[1].amount != 5000 {
+	if r.excluded != (reconciliationExclusions{unallocated: 1000, elsewhere: 5000}) {
 		t.Fatalf("lost an unallocated prior receipt or attributed another party's allocation: %v", r.excluded)
 	}
 }

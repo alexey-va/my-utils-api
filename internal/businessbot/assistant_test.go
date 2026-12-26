@@ -25,7 +25,8 @@ func assistantFixture() business.Workspace {
 		},
 		Invoices: []business.InvoiceView{{Invoice: business.Invoice{
 			ID: "fixture-private-invoice", CounterpartyID: "alpha", TemplateID: "rent", Period: "2026-09", IsCurrent: true,
-			Documents: []business.Document{{ID: "fixture-private-document"}},
+			Number: "7", Provider: "local", ProviderState: "imported", PeriodStart: "2026-09-01", PeriodEnd: "2026-09-30",
+			Documents: []business.Document{{ID: "fixture-private-document", Kind: "invoice", MIMEType: "application/pdf"}},
 		}}},
 		Payments: []business.PaymentView{{Payment: business.Payment{Description: "fixture-private-payment"}}},
 		Bank:     business.Bank{Error: "fixture-private-bank"},
@@ -88,7 +89,7 @@ func TestAssistantProjectsOnlyAllowedFieldsAndUsesCanonicalInvoiceTemplate(t *te
 	if workspace.Counterparties[0].Templates[0].Items[0].Description == "changed draft" {
 		t.Fatal("draft shares template items with workspace")
 	}
-	if !strings.Contains(result.Reply, "123,45 ₽") || strings.Contains(result.Reply, "fixture-private-") {
+	if result.Reply != "Счёт за 10.2026 · 123,45 ₽\nАльфа · Аренда\nДата счёта 01.10.2026" {
 		t.Fatalf("reply = %q", result.Reply)
 	}
 	wantReads := [][3]string{{"owner-a", "", ""}, {"owner-a", "", ""}, {"owner-a", "2026-10", "alpha"}, {"owner-a", "", ""}}
@@ -125,13 +126,13 @@ func TestAssistantDraftValidation(t *testing.T) {
 		{"party missing", "prepare_document_draft", `{"kind":"invoice","template_id":"rent","period":"2026-10"}`, "Уточните плательщика", "", ""},
 		{"month missing", "prepare_document_draft", `{"kind":"invoice","counterparty_id":"alpha","template_id":"rent"}`, "Уточните месяц и год", "", ""},
 		{"foreign template", "prepare_document_draft", `{"kind":"invoice","counterparty_id":"alpha","template_id":"other","period":"2026-10"}`, "нет такого шаблона", "", ""},
-		{"redeliver current invoice", "prepare_document_draft", `{"kind":"invoice","counterparty_id":"alpha","template_id":"rent","period":"2026-09"}`, "", "invoice", "Подтвердите получение PDF"},
+		{"redeliver current invoice", "prepare_document_draft", `{"kind":"invoice","counterparty_id":"alpha","template_id":"rent","period":"2026-09"}`, "", "invoice", "Готовый счёт №7 за 09.2026\nАльфа · Аренда"},
 		{"act requires invoice", "prepare_document_draft", `{"kind":"act","counterparty_id":"alpha","template_id":"rent","period":"2026-10"}`, "нужен действующий счёт", "", ""},
-		{"act from invoice", "prepare_document_draft", `{"kind":"act","counterparty_id":"alpha","template_id":"rent","period":"2026-09"}`, "", "act", "неподписанный PDF"},
-		{"contract records intent", "prepare_document_draft", `{"kind":"contract","counterparty_id":"alpha","template_id":"rent","period":"2026-09"}`, "", "contract", "Генерация файла договора пока недоступна"},
+		{"act from invoice", "prepare_document_draft", `{"kind":"act","counterparty_id":"alpha","template_id":"rent","period":"2026-09"}`, "", "act", "Акт услуг за 09.2026\nБез номера и подписи\nАльфа · Аренда\nСчёт №7"},
+		{"contract records intent", "prepare_document_draft", `{"kind":"contract","counterparty_id":"alpha","template_id":"rent","period":"2026-09"}`, "", "contract", "PDF договора пока недоступен"},
 		{"reconciliation date invalid", "prepare_document_draft", `{"kind":"reconciliation","counterparty_id":"alpha","from":"2026-02-29","to":"2026-09-30"}`, "начальную и конечную даты", "", ""},
 		{"reconciliation reversed", "prepare_document_draft", `{"kind":"reconciliation","counterparty_id":"alpha","from":"2026-10-01","to":"2026-09-30"}`, "начальную и конечную даты", "", ""},
-		{"reconciliation valid", "prepare_document_draft", `{"kind":"reconciliation","counterparty_id":"alpha","from":"2026-09-01","to":"2026-09-30"}`, "", "reconciliation", "с 2026-09-01 по 2026-09-30"},
+		{"reconciliation valid", "prepare_document_draft", `{"kind":"reconciliation","counterparty_id":"alpha","from":"2026-09-01","to":"2026-09-30"}`, "", "reconciliation", "01.09.2026 — 30.09.2026 включительно"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			calls := 0
@@ -216,9 +217,107 @@ func TestResolveActDraftUsesSavedMonthlyPDF(t *testing.T) {
 				if draft == nil || draft.Kind != "act" || draft.Period != args.Period || draft.InvoiceRequest != nil || problem != "" {
 					t.Fatalf("draft = %+v, problem = %q", draft, problem)
 				}
+				if got := draft.reply(); got != "Сохранённый акт услуг за 11.2026\nАльфа · Аренда\nСчёт №7 · 01.09.2026 — 30.11.2026" {
+					t.Fatalf("monthly act and original service period = %q", got)
+				}
 			} else if draft != nil || problem == "" {
 				t.Fatalf("expected a rejected draft, got %+v and %q", draft, problem)
 			}
 		})
+	}
+}
+
+func TestDraftBindsOnlyOneContractAndReusesCoveredMonth(t *testing.T) {
+	workspace := assistantFixture()
+	party := &workspace.Counterparties[0]
+	args := draftArgs{Kind: "invoice", CounterpartyID: party.ID, Period: "2026-11"}
+	const today = "2026-12-01"
+	draft, problem := resolveDraft(workspace, args, today)
+	if problem != "" || draft == nil || draft.InvoiceRequest.ConfirmedTemplateLabel != "Аренда" {
+		t.Fatalf("sole template was not bound: %q", problem)
+	}
+	party.Templates = append(party.Templates, business.InvoiceTemplate{ID: "shop", Label: "Магазин"})
+	if draft, _ := resolveDraft(workspace, args, today); draft != nil {
+		t.Fatal("ambiguous contract was selected silently")
+	}
+	args.TemplateID = "rent"
+	party.Inactive = true
+	if draft, _ := resolveDraft(workspace, args, today); draft != nil {
+		t.Fatal("inactive payer was offered a new charge")
+	}
+	invoice := &workspace.Invoices[0]
+	invoice.PeriodEnd = "2026-11-30"
+	draft, problem = resolveDraft(workspace, args, today)
+	if problem != "" || draft == nil || draft.ExistingInvoiceID != invoice.ID || len(draft.InvoiceRequest.Items) != 0 ||
+		!strings.Contains(draft.reply(), "01.09.2026 — 30.11.2026") {
+		t.Fatalf("cumulative original should be returned without a new charge: %+v, %q", draft, problem)
+	}
+	party.Inactive = false
+	invoice.ProviderState = "pending"
+	if draft, _ := resolveDraft(workspace, args, today); draft != nil {
+		t.Fatal("uncertain issuance must not permit delivery or another invoice")
+	}
+	invoice.ProviderState = "imported"
+	args.Kind, args.Period = "act", invoice.Period
+	if draft, _ := resolveDraft(workspace, args, today); draft != nil {
+		t.Fatal("a cumulative invoice must not generate a monthly act for the full sum")
+	}
+}
+
+func TestAssistantGroupScopeAndPrivateCatalog(t *testing.T) {
+	workspace := reconciliationGroupWorkspace()
+	group := &workspace.TenantGroups[0]
+	group.Email = "private@example.invalid"
+	for query, want := range map[catalogArgs]string{
+		{Query: "орби"}:            `{"choices":[{"id":"group:orbit-test","name":"Орбита","group":true}]}`,
+		{CounterpartyID: group.ID}: `{"choices":[{"id":"alpha","name":"Альфа"},{"id":"beta","name":"Бета"}]}`,
+	} {
+		got, err := json.Marshal(catalogPageFor(workspace, query))
+		if err != nil || string(got) != want {
+			t.Fatalf("catalog: %s, %v", got, err)
+		}
+	}
+	args := draftArgs{Kind: "invoice", CounterpartyID: group.ID, TemplateID: "rent", Period: "2026-10"}
+	if draft, _ := resolveDraft(workspace, args, "2026-11-01"); draft != nil {
+		t.Fatal("a group cannot issue an invoice")
+	}
+	for _, changed := range []bool{false, true} {
+		service := &reconciliationMenuService{workspace: reconciliationGroupWorkspace()}
+		sender := &reconciliationMenuSender{t: t}
+		a := &Assistant{workspace: service.Workspace, complete: func(context.Context, openrouter.Request) (openrouter.Response, error) {
+			return assistantCall("draft", "prepare_document_draft", `{"kind":"reconciliation","counterparty_id":"group:orbit-test","from":"2026-10-01","to":"2026-10-31"}`), nil
+		}}
+		bot := NewTelegram("workspace-owner", 42, func(context.Context) bool { return true }, sender, service, a)
+		dispatchReconciliationMenu(t, bot, "Сверка по всей группе Орбита за октябрь 2026", false, 1)
+		if sender.pdfs != 0 || !strings.Contains(sender.messages[0].text, "Все договоры · Орбита") {
+			t.Fatal("missing explicit group scope before confirmation")
+		}
+		if changed {
+			service.workspace.TenantGroups[0].CounterpartyIDs[1] = "gamma"
+		}
+		pressReconciliationMenu(t, bot, sender, "Сформировать PDF")
+		if changed {
+			if sender.pdfs != 0 || len(service.generated) != 0 || !strings.Contains(sender.messages[1].text, "Состав группы изменился") {
+				t.Fatal("changed group was not rejected")
+			}
+		} else if sender.pdfs != 1 || len(service.generated) != 1 || service.generated[0][1] != group.ID {
+			t.Fatal("confirmed group did not use the shared reconciliation generator")
+		}
+	}
+}
+
+func TestOriginalActAndInvoiceRemainAvailableForTheirOwnPeriod(t *testing.T) {
+	for _, span := range [][2]string{{"2026-09-15", "2026-09-30"}, {"2026-09-01", "2026-11-30"}} {
+		workspace := assistantFixture()
+		invoice := &workspace.Invoices[0]
+		invoice.PeriodStart, invoice.PeriodEnd = span[0], span[1]
+		invoice.Documents = append(invoice.Documents, business.Document{ID: "original-act", Kind: "act", MIMEType: "application/pdf"})
+		for _, kind := range []string{"invoice", "act"} {
+			draft, problem := resolveDraft(workspace, draftArgs{Kind: kind, CounterpartyID: "alpha", TemplateID: "rent", Period: invoice.Period}, "2026-12-01")
+			if problem != "" || draft == nil || draft.ExistingInvoiceID != invoice.ID || kind == "act" && !draft.ExistingAct ||
+				!strings.Contains(draft.reply(), displayDate(span[0])+" — "+displayDate(span[1])) {
+				t.Fatalf("missing original %s for %v: %+v, %q", kind, span, draft, problem)
+			}
+		}
 	}
 }

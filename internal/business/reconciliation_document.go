@@ -18,12 +18,12 @@ import (
 
 type reconciliationRow struct {
 	date, id, description string
+	basis                 string
 	debit, credit         int64
 }
 
-type reconciliationReceipt struct {
-	date, description string
-	amount            int64
+type reconciliationExclusions struct {
+	unallocated, advance, historical, elsewhere int64
 }
 
 type reconciliationBalances struct{ opening, debit, credit, closing int64 }
@@ -33,9 +33,10 @@ type reconciliationStatement struct {
 	seller      Seller
 	buyer       Counterparty
 	from, to    string
+	basis       string
 	generatedAt time.Time
 	rows        []reconciliationRow
-	excluded    []reconciliationReceipt
+	excluded    reconciliationExclusions
 	notes       []string
 }
 
@@ -101,6 +102,7 @@ func buildReconciliationReport(s state, party, from, to string, generatedAt time
 		return report, invalid("Сначала заполните реквизиты поставщика")
 	}
 	payments := paymentViews(s)
+	var excluded reconciliationExclusions
 	for _, buyer := range buyers {
 		member := buildPartyReconciliation(s, buyer, from, to, generatedAt, payments)
 		report.members = append(report.members, member)
@@ -108,10 +110,28 @@ func buildReconciliationReport(s state, party, from, to string, generatedAt time
 		report.total.debit += member.debit
 		report.total.credit += member.credit
 		report.total.closing += member.closing
+		excluded.unallocated += member.excluded.unallocated
+		excluded.advance += member.excluded.advance
+		excluded.historical += member.excluded.historical
+		excluded.elsewhere += member.excluded.elsewhere
 		for _, note := range member.notes {
 			if !slices.Contains(report.notes, note) {
 				report.notes = append(report.notes, note)
 			}
+		}
+	}
+	// Keep review information in the owner's caption, bounded even for a large group.
+	for _, item := range []struct {
+		label  string
+		amount int64
+	}{
+		{"Проверьте нераспределённые платежи", excluded.unallocated},
+		{"Аванс вне сальдо", excluded.advance},
+		{"Поступления вне текущего учёта", excluded.historical},
+		{"Зачтено другому плательщику", excluded.elsewhere},
+	} {
+		if item.amount > 0 {
+			report.notes = append(report.notes, item.label+" · "+reconciliationMoney(item.amount)+" ₽")
 		}
 	}
 	return report, nil
@@ -131,6 +151,7 @@ func buildPartyReconciliation(s state, buyer Counterparty, from, to string, gene
 	}
 	invoices := map[string]Invoice{}
 	coverageFrom, uncertain := from, false
+	bases := map[string]bool{}
 	for _, invoice := range s.Invoices {
 		if !invoice.IsCurrent || invoice.CounterpartyID != party {
 			continue
@@ -139,27 +160,16 @@ func buildPartyReconciliation(s state, buyer Counterparty, from, to string, gene
 		if invoice.IssueDate > to {
 			continue
 		}
-		coverageFrom = min(coverageFrom, invoice.IssueDate)
-		description := "Начисление: " + reconciliationInvoiceLabel(invoice)
-		if invoice.PeriodStart != "" && invoice.PeriodEnd != "" {
-			description += "\nУслуги: " + reconciliationDate(invoice.PeriodStart) + " - " + reconciliationDate(invoice.PeriodEnd)
-		}
-		if invoice.Basis != "" {
-			description += "\n" + reconciliationShort(invoice.Basis, 150)
-		}
-		if invoice.ProviderState == "unknown" || invoice.ProviderState == "pending" {
+		if !confirmedInvoice(invoice) {
 			uncertain = true
-			description += "\nВыставление счёта требует проверки"
+			continue
 		}
-		add(reconciliationRow{date: invoice.IssueDate, id: "0-" + invoice.ID, description: description, debit: invoice.AmountMinor})
+		coverageFrom = min(coverageFrom, invoice.IssueDate)
+		bases[strings.TrimSpace(invoice.Basis)] = true
+		description := "Начисление за " + reconciliationPeriod(invoice) + " по счёту № " + invoice.Number
+		add(reconciliationRow{date: invoice.IssueDate, id: "0-" + invoice.ID, description: description, debit: invoice.AmountMinor, basis: invoice.Basis})
 	}
-	allocations := map[string][]Allocation{}
-	for _, allocation := range s.Allocations {
-		if _, current := invoices[allocation.InvoiceID]; current {
-			allocations[allocation.PaymentID] = append(allocations[allocation.PaymentID], allocation)
-		}
-	}
-	unidentified, unresolved := false, false
+	unidentified := false
 	for _, payment := range payments {
 		if payment.Date > to {
 			continue
@@ -169,53 +179,53 @@ func buildPartyReconciliation(s state, buyer Counterparty, from, to string, gene
 			linkedInvoice, linked := findInvoice(s, payment.HistoricalInvoiceID)
 			belongs = belongs || linked && linkedInvoice.CounterpartyID == party
 			if belongs && payment.Date >= from {
-				description := "Историческое поступление / вне текущего учёта"
-				if linked {
-					description += "\n" + reconciliationInvoiceLabel(linkedInvoice)
-				}
-				r.excluded = append(r.excluded, reconciliationReceipt{payment.Date, description, payment.AmountMinor})
+				r.excluded.historical += payment.AmountMinor
 			}
 			continue
 		}
 		var credited int64
-		labels, seen := []string{}, map[string]bool{}
-		for _, allocation := range allocations[payment.ID] {
-			credited += allocation.AmountMinor
-			if !seen[allocation.InvoiceID] {
-				seen[allocation.InvoiceID] = true
-				labels = append(labels, reconciliationInvoiceLabel(invoices[allocation.InvoiceID]))
+		var basis string
+		for _, allocation := range payment.Allocations {
+			if invoice, ok := invoices[allocation.InvoiceID]; ok {
+				bases[strings.TrimSpace(invoice.Basis)] = true
+				if credited == 0 {
+					basis = invoice.Basis
+				} else if basis != invoice.Basis {
+					basis = ""
+				}
+				credited += allocation.AmountMinor
 			}
 		}
 		if credited > 0 {
-			sort.Strings(labels)
-			description := "Поступление оплаты\n" + strings.Join(labels[:min(3, len(labels))], "; ")
-			if len(labels) > 3 {
-				description += fmt.Sprintf("; ещё счетов: %d", len(labels)-3)
+			description := reconciliationPaymentLabel(payment.Description)
+			if description != "Оплата по договору" {
+				basis = ""
 			}
-			if credited != payment.AmountMinor {
-				description += "\nЧасть поступления " + reconciliationMoney(payment.AmountMinor) + " руб."
-			}
-			add(reconciliationRow{date: payment.Date, id: "1-" + payment.ID, description: description, credit: credited})
+			add(reconciliationRow{date: payment.Date, id: "1-" + payment.ID, description: description, credit: credited, basis: basis})
 			coverageFrom = min(coverageFrom, payment.Date)
 		}
 		if elsewhere := payment.AllocatedMinor - credited; belongs && payment.Date >= from && elsewhere > 0 {
-			r.excluded = append(r.excluded, reconciliationReceipt{payment.Date, "Распределено по счетам другого контрагента", elsewhere})
+			r.excluded.elsewhere += elsewhere
 		}
-		if belongs && payment.UnallocatedMinor > 0 {
-			unresolved = unresolved || payment.UnallocatedMinor > payment.AdvanceMinor
-			prefix := ""
-			if payment.Date < from {
-				prefix = "До начала периода. "
-			}
-			if payment.AdvanceMinor > 0 {
-				r.excluded = append(r.excluded, reconciliationReceipt{payment.Date, prefix + "Аванс; не зачтён в сальдо по начислениям", payment.AdvanceMinor})
-			}
-			if remaining := payment.UnallocatedMinor - payment.AdvanceMinor; remaining > 0 {
-				r.excluded = append(r.excluded, reconciliationReceipt{payment.Date, prefix + "Не распределено по счетам; требуется проверка", remaining})
-			}
+		if belongs {
+			r.excluded.advance += payment.AdvanceMinor
+			r.excluded.unallocated += payment.UnallocatedMinor - payment.AdvanceMinor
 		}
 		if payment.CounterpartyID == "" && uniquePayerID(s, payment.PayerINN) == "" && payment.UnallocatedMinor > payment.AdvanceMinor {
 			unidentified = true
+		}
+	}
+	// A receipt may settle a future invoice on a different contract. Only
+	// print one shared heading when it applies to every charge and payment.
+	if len(bases) == 1 {
+		for basis := range bases {
+			r.basis = reconciliationShort(basis, 240)
+		}
+	} else if len(bases) > 1 {
+		for i, row := range r.rows {
+			if basis := reconciliationShort(row.basis, 100); basis != "" {
+				r.rows[i].description += "\n" + basis
+			}
 		}
 	}
 	sort.Slice(r.rows, func(i, j int) bool {
@@ -232,22 +242,48 @@ func buildPartyReconciliation(s state, buyer Counterparty, from, to string, gene
 		}
 	}
 	if !covered {
-		r.notes = append(r.notes, "Полная банковская выписка за "+reconciliationDate(coverageFrom)+" - "+reconciliationDate(to)+" не подтверждена; возможны отсутствующие поступления.")
-	}
-	if unresolved {
-		r.notes = append(r.notes, "Есть нераспределённые поступления контрагента на дату окончания периода, в том числе до его начала. До проверки сальдо не является окончательным.")
+		note := "Выписка неполная. Проверьте поступления."
+		if end := s.Bank.CoverageEnd; end != "" && end < to {
+			note = "Выписка только по " + reconciliationDate(end) + ". Проверьте поступления."
+		}
+		r.notes = append(r.notes, note)
 	}
 	if unidentified {
-		r.notes = append(r.notes, "В реестре есть поступления по дату окончания периода без установленного контрагента. Их принадлежность требует проверки.")
+		r.notes = append(r.notes, "Уточните плательщика по неопознанным поступлениям.")
 	}
 	if uncertain {
-		r.notes = append(r.notes, "В расчёт включены текущие счета, выставление которых ещё не подтверждено; суммы требуют проверки.")
+		r.notes = append(r.notes, "Неподтверждённые счета исключены. Проверьте выставление.")
 	}
 	return r
 }
 
-func reconciliationInvoiceLabel(invoice Invoice) string {
-	return "счёт № " + invoice.Number + " от " + reconciliationDate(invoice.IssueDate)
+func reconciliationPeriod(invoice Invoice) string {
+	scope := invoiceScope(invoice)
+	if !scope.wholeMonths() {
+		return reconciliationDate(scope.start) + "–" + reconciliationDate(scope.end)
+	}
+	months := [...]string{"", "январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь"}
+	start, _ := time.Parse(time.DateOnly, scope.start)
+	end, _ := time.Parse(time.DateOnly, scope.end)
+	last := months[end.Month()] + " " + scope.end[:4]
+	if scope.start[:7] == scope.end[:7] {
+		return last
+	}
+	if start.Year() != end.Year() {
+		return months[start.Month()] + " " + scope.start[:4] + " – " + last
+	}
+	return months[start.Month()] + "–" + last
+}
+
+func reconciliationPaymentLabel(purpose string) string {
+	// The bank reference describes the payment, even when it settled several invoices.
+	if ref := referenceIn(purpose); ref.number != "" {
+		return "Оплата по счёту № " + ref.number + " от " + reconciliationDate(ref.date)
+	}
+	if refs := invoiceNumberReference.FindAllStringSubmatch(purpose, 2); len(refs) == 1 {
+		return "Оплата по счёту № " + strings.TrimRight(refs[0][1], ".")
+	}
+	return "Оплата по договору"
 }
 
 func reconciliationDate(value string) string {
@@ -278,7 +314,8 @@ func reconciliationMoney(minor int64) string {
 	return sign + strings.Join(parts, ",")
 }
 
-const reconciliationMargin, reconciliationWidth, reconciliationBottom = 14.0, 182.0, 277.0
+const reconciliationMargin, reconciliationWidth, reconciliationBottom = 14.0, 182.0, 283.0
+const reconciliationLine, reconciliationRowHeight = 3.9, 6.7
 
 func renderReconciliation(report reconciliationReport) ([]byte, error) {
 	const margin, width = reconciliationMargin, reconciliationWidth
@@ -288,15 +325,17 @@ func renderReconciliation(report reconciliationReport) ([]byte, error) {
 		title = "Сводный акт сверки"
 	}
 	pdf := fpdf.New("P", "mm", "A4", "")
-	pdf.SetMargins(margin, 15, margin)
-	pdf.SetAutoPageBreak(true, 20)
+	pdf.SetMargins(margin, margin, margin)
+	pdf.SetCellMargin(0)
+	pdf.SetAutoPageBreak(true, margin)
 	pdf.AddUTF8FontFromBytes("Go", "", goregular.TTF)
 	pdf.AddUTF8FontFromBytes("Go", "B", gobold.TTF)
 	pdf.SetTitle(title+" взаимных расчётов", true)
 	pdf.SetAuthor(r.seller.Name, true)
 	pdf.SetCreationDate(r.generatedAt)
 	pdf.SetCatalogSort(true)
-	pdf.SetLineWidth(0.2)
+	pdf.SetLineWidth(0.16)
+	pdf.SetFillColor(241, 243, 245)
 	pdf.SetDrawColor(150, 150, 150)
 	pdf.SetTextColor(25, 25, 25)
 	sectionTitle, sectionName, sectionStart := title, report.groupName, 1
@@ -310,10 +349,9 @@ func renderReconciliation(report reconciliationReport) ([]byte, error) {
 		}
 	})
 	pdf.SetFooterFunc(func() {
-		pdf.SetY(-13)
+		pdf.SetY(-11)
 		pdf.SetFont("Go", "", 7.5)
-		pdf.CellFormat(110, 5, "Сформировано "+r.generatedAt.In(time.FixedZone("MSK", 3*3600)).Format("02.01.2006 15:04")+" МСК", "", 0, "L", false, 0, "")
-		pdf.CellFormat(width-110, 5, fmt.Sprintf("Страница %d/{nb}", pdf.PageNo()), "", 0, "R", false, 0, "")
+		pdf.CellFormat(width, 4, fmt.Sprintf("Страница %d/{nb}", pdf.PageNo()), "", 0, "R", false, 0, "")
 	})
 	pdf.AliasNbPages("")
 	if report.groupName != "" {
@@ -330,58 +368,58 @@ func renderReconciliation(report reconciliationReport) ([]byte, error) {
 	return output.Bytes(), nil
 }
 
-func drawReconciliationStatement(pdf *fpdf.Fpdf, r reconciliationStatement) {
-	const margin, width, bottom = reconciliationMargin, reconciliationWidth, reconciliationBottom
+func drawReconciliationTitle(pdf *fpdf.Fpdf, title string, r reconciliationStatement) {
 	pdf.AddPage()
 	pdf.SetFont("Go", "B", 17)
-	pdf.CellFormat(width, 9, "АКТ СВЕРКИ", "", 1, "C", false, 0, "")
+	pdf.CellFormat(reconciliationWidth, 7.3, title, "", 1, "C", false, 0, "")
+	pdf.Ln(1)
 	pdf.SetFont("Go", "", 12)
-	pdf.CellFormat(width, 7, "взаимных расчётов", "", 1, "C", false, 0, "")
+	pdf.CellFormat(reconciliationWidth, 5.2, "взаимных расчётов", "", 1, "C", false, 0, "")
+	pdf.Ln(1.4)
 	pdf.SetFont("Go", "", 10)
-	pdf.CellFormat(width, 7, "за период с "+reconciliationDate(r.from)+" по "+reconciliationDate(r.to), "", 1, "C", false, 0, "")
-	pdf.Ln(6)
-	for _, party := range []struct{ label, name, inn string }{{"Поставщик", r.seller.Name, r.seller.INN}, {"Контрагент", r.buyer.Name, r.buyer.INN}} {
+	pdf.CellFormat(reconciliationWidth, 4.3, "за период с "+reconciliationDate(r.from)+" по "+reconciliationDate(r.to), "", 1, "C", false, 0, "")
+	pdf.Ln(5)
+}
+
+func drawReconciliationStatement(pdf *fpdf.Fpdf, r reconciliationStatement) {
+	drawReconciliationTitle(pdf, "АКТ СВЕРКИ", r)
+	parties := []struct{ label, name, inn string }{{"Поставщик", r.seller.Name, r.seller.INN}, {"Контрагент", r.buyer.Name, r.buyer.INN}}
+	for _, party := range parties {
 		pdf.SetFont("Go", "B", 9.5)
-		pdf.MultiCell(width, 5, party.label+": "+party.name, "", "L", false)
+		pdf.MultiCell(reconciliationWidth, 4.1, party.label+": "+party.name, "", "L", false)
 		if party.inn != "" {
 			pdf.SetFont("Go", "", 9)
-			pdf.MultiCell(width, 5, "ИНН "+party.inn, "", "L", false)
+			pdf.MultiCell(reconciliationWidth, reconciliationLine, "ИНН "+party.inn, "", "L", false)
 		}
-		pdf.Ln(2)
+		pdf.Ln(1.75)
 	}
-	pdf.SetFont("Go", "", 9)
-	pdf.MultiCell(width, 4.6, "По данным поставщика. Валюта: российский рубль.", "", "L", false)
-	pdf.Ln(4)
-	// A fixed four-column grid leaves room for readable money and long references.
+	if r.basis != "" {
+		pdf.SetFont("Go", "", 9)
+		pdf.MultiCell(reconciliationWidth, reconciliationLine, r.basis, "", "L", false)
+	}
+	pdf.Ln(3.2)
+
+	// Keep the last operation, closing balance and both signature fields together.
+	const half, nameLine = 86.0, 3.7
+	pdf.SetFont("Go", "", 8.5)
+	nameHeight := nameLine * float64(max(len(pdf.SplitText(r.seller.Name, half)), len(pdf.SplitText(r.buyer.Name, half))))
+	signatureHeight := 30 + nameHeight
 	widths := []float64{23, 85, 37, 37}
-	row := func(values []string, columns []float64, style string, fill bool) {
-		drawReconciliationRow(pdf, values, columns, 2, style, fill)
-	}
 	header := func() {
-		row([]string{"Дата", "Документ / операция", "Дебет, руб.", "Кредит, руб."}, widths, "B", true)
+		drawReconciliationRow(pdf, []string{"Дата", "Документ / операция", "Дебет, руб.", "Кредит, руб."}, widths, 2, "B", 2*reconciliationRowHeight, nil)
 	}
-	ensure := func(height float64, repeat func()) {
-		if pdf.GetY()+height > bottom {
-			pdf.AddPage()
-			if repeat != nil {
-				repeat()
-			}
-		}
-	}
-	ensure(30, nil)
-	header()
-	balanceRow := func(label string, amount int64) {
+	balance := func(label string, amount int64, reserve float64) {
 		debit, credit := "", ""
 		if amount >= 0 {
 			debit = reconciliationMoney(amount)
 		} else {
 			credit = reconciliationMoney(-amount)
 		}
-		ensure(15, header)
-		row([]string{"", label, debit, credit}, widths, "B", true)
+		drawReconciliationRow(pdf, []string{"", label, debit, credit}, widths, 2, "B", reserve, header)
 	}
-	balanceRow("Сальдо на начало периода", r.opening)
-	for _, entry := range r.rows {
+	header()
+	balance("Сальдо на начало периода", r.opening, 0)
+	for i, entry := range r.rows {
 		debit, credit := "", ""
 		if entry.debit != 0 {
 			debit = reconciliationMoney(entry.debit)
@@ -389,92 +427,84 @@ func drawReconciliationStatement(pdf *fpdf.Fpdf, r reconciliationStatement) {
 		if entry.credit != 0 {
 			credit = reconciliationMoney(entry.credit)
 		}
-		pdf.SetFont("Go", "", 9)
-		height := max(9.0, float64(len(pdf.SplitText(entry.description, widths[1]-4)))*4.5+4)
-		ensure(height, header)
-		row([]string{reconciliationDate(entry.date), entry.description, debit, credit}, widths, "", false)
-	}
-	ensure(30, header)
-	row([]string{"", "Обороты за период", reconciliationMoney(r.debit), reconciliationMoney(r.credit)}, widths, "B", true)
-	balanceRow("Сальдо на конец периода", r.closing)
-	pdf.Ln(4)
-	pdf.SetFont("Go", "B", 9.5)
-	result := "Сальдо на " + reconciliationDate(r.to) + " по данным реестра: "
-	switch {
-	case r.closing > 0:
-		result += reconciliationMoney(r.closing) + " руб. в пользу поставщика."
-	case r.closing < 0:
-		result += reconciliationMoney(-r.closing) + " руб. в пользу контрагента."
-	default:
-		result += "0,00 руб."
-	}
-	pdf.MultiCell(width, 5, result, "", "L", false)
-	if len(r.excluded) > 0 {
-		ensure(38, nil)
-		pdf.Ln(5)
-		pdf.SetFont("Go", "B", 10)
-		pdf.MultiCell(width, 5, "Поступления, не включённые в сальдо", "", "L", false)
-		pdf.SetFont("Go", "", 8)
-		pdf.MultiCell(width, 4.2, "Поступления периода и нераспределённые остатки до его начала.", "", "L", false)
-		pdf.Ln(2)
-		extraWidths := []float64{23, 122, 37}
-		extraHeader := func() {
-			row([]string{"Дата", "Основание исключения", "Сумма, руб."}, extraWidths, "B", true)
+		reserve := 0.0
+		if i == len(r.rows)-1 {
+			reserve = reconciliationRowHeight + signatureHeight
 		}
-		extraHeader()
-		for _, receipt := range r.excluded {
-			pdf.SetFont("Go", "", 9)
-			height := max(9.0, float64(len(pdf.SplitText(receipt.description, extraWidths[1]-4)))*4.5+4)
-			ensure(height, extraHeader)
-			row([]string{reconciliationDate(receipt.date), receipt.description, reconciliationMoney(receipt.amount)}, extraWidths, "", false)
-		}
+		drawReconciliationRow(pdf, []string{reconciliationDate(entry.date), entry.description, debit, credit}, widths, 2, "", reserve, header)
 	}
-	ensure(45, nil)
-	pdf.Ln(7)
-	y := pdf.GetY()
+	balance("Сальдо на конец периода", r.closing, signatureHeight)
+
+	top := pdf.GetY() + 6.3
+	line := top + 12.7 + nameHeight
+	pdf.SetDrawColor(80, 80, 80)
 	for i, party := range []struct{ label, name string }{{"От поставщика", r.seller.Name}, {"От контрагента", r.buyer.Name}} {
-		x := margin + float64(i)*96
-		pdf.SetXY(x, y)
+		x := reconciliationMargin + float64(i)*(half+10)
+		pdf.SetXY(x, top)
 		pdf.SetFont("Go", "B", 9)
-		pdf.MultiCell(86, 5, party.label, "", "L", false)
+		pdf.CellFormat(half, 4, party.label, "", 0, "L", false, 0, "")
+		pdf.SetXY(x, top+4.6)
+		pdf.SetFont("Go", "", 8.5)
+		pdf.MultiCell(half, nameLine, party.name, "", "L", false)
+		pdf.Line(x, line, x+33.5, line)
+		pdf.Line(x+40.5, line, x+half, line)
+		pdf.SetXY(x+33.5, line-2.5)
 		pdf.SetFont("Go", "", 8)
-		pdf.SetX(x)
-		pdf.MultiCell(86, 4.2, reconciliationShort(party.name, 80), "", "L", false)
-		pdf.SetXY(x, y+20)
-		pdf.CellFormat(86, 6, "________________ / ____________________", "", 1, "L", false, 0, "")
-		pdf.SetXY(x, y+26)
-		pdf.CellFormat(86, 5, "подпись                         расшифровка", "", 1, "L", false, 0, "")
-		pdf.SetXY(x, y+32)
-		pdf.CellFormat(86, 5, "Дата: __________________", "", 1, "L", false, 0, "")
+		pdf.CellFormat(7, 3, "/", "", 0, "C", false, 0, "")
+		pdf.SetTextColor(80, 80, 80)
+		pdf.SetFont("Go", "", 7.5)
+		pdf.SetXY(x, line+0.4)
+		pdf.CellFormat(33.5, 3.5, "подпись", "", 0, "C", false, 0, "")
+		pdf.SetX(x + 40.5)
+		pdf.CellFormat(half-40.5, 3.5, "расшифровка", "", 0, "C", false, 0, "")
+		pdf.SetTextColor(25, 25, 25)
+		pdf.SetFont("Go", "", 8)
+		pdf.SetXY(x, line+7.5)
+		pdf.CellFormat(8, 3.5, "Дата", "", 0, "L", false, 0, "")
+		pdf.Line(x+8.5, line+10.5, x+56, line+10.5)
 	}
+	pdf.SetDrawColor(150, 150, 150)
 }
 
-func drawReconciliationRow(pdf *fpdf.Fpdf, values []string, columns []float64, textColumns int, style string, fill bool) {
+func drawReconciliationRow(pdf *fpdf.Fpdf, values []string, columns []float64, textColumns int, style string, reserve float64, header func()) {
+	const padding = 1.75
 	pdf.SetFont("Go", style, 9)
-	height := 9.0
-	for i, value := range values[:textColumns] {
-		height = max(height, float64(len(pdf.SplitText(value, columns[i]-4)))*4.5+4)
+	height := reconciliationRowHeight
+	lines := make([][]string, len(values))
+	for i, value := range values {
+		if i < textColumns {
+			lines[i] = pdf.SplitText(value, columns[i]-2*padding)
+		} else {
+			lines[i] = strings.Split(value, "\n")
+		}
+		height = max(height, reconciliationRowHeight+float64(len(lines[i])-1)*reconciliationLine)
+	}
+	if pdf.GetY()+height+reserve > reconciliationBottom {
+		pdf.AddPage()
+		if header != nil {
+			header()
+		}
 	}
 	x, y := reconciliationMargin, pdf.GetY()
-	for i, value := range values {
-		pdf.SetFillColor(241, 243, 245)
-		if fill {
-			pdf.Rect(x, y, columns[i], height, "DF")
-		} else {
-			pdf.Rect(x, y, columns[i], height, "D")
+	for i, cell := range lines {
+		border, align := "D", "L"
+		if style == "B" {
+			border = "DF"
 		}
-		pdf.SetXY(x+2, y+2)
-		align := "L"
-		pdf.SetFont("Go", style, 9)
 		if i >= textColumns {
 			align = "R"
-			available := columns[i] - 4 - 2*pdf.GetCellMargin()
-			if textWidth := pdf.GetStringWidth(value); textWidth > available {
+		}
+		pdf.Rect(x, y, columns[i], height, border)
+		available := columns[i] - 2*padding
+		lineY := y + (height-float64(len(cell))*reconciliationLine)/2
+		for _, line := range cell {
+			pdf.SetFont("Go", style, 9)
+			if textWidth := pdf.GetStringWidth(line); textWidth > available {
 				pdf.SetFont("Go", style, 9*available/textWidth)
 			}
-			pdf.CellFormat(columns[i]-4, 4.5, value, "", 0, align, false, 0, "")
-		} else {
-			pdf.MultiCell(columns[i]-4, 4.5, value, "", align, false)
+			pdf.SetXY(x+padding, lineY)
+			pdf.CellFormat(available, reconciliationLine, line, "", 0, align, false, 0, "")
+			lineY += reconciliationLine
 		}
 		x += columns[i]
 	}
@@ -483,44 +513,30 @@ func drawReconciliationRow(pdf *fpdf.Fpdf, values []string, columns []float64, t
 
 func drawReconciliationSummary(pdf *fpdf.Fpdf, report reconciliationReport) {
 	r := report.members[0]
-	pdf.AddPage()
-	pdf.SetFont("Go", "B", 17)
-	pdf.CellFormat(reconciliationWidth, 9, "СВОДНЫЙ АКТ СВЕРКИ", "", 1, "C", false, 0, "")
-	pdf.SetFont("Go", "", 12)
-	pdf.CellFormat(reconciliationWidth, 7, "взаимных расчётов", "", 1, "C", false, 0, "")
-	pdf.SetFont("Go", "", 10)
-	pdf.CellFormat(reconciliationWidth, 7, "за период с "+reconciliationDate(r.from)+" по "+reconciliationDate(r.to), "", 1, "C", false, 0, "")
-	pdf.Ln(7)
+	drawReconciliationTitle(pdf, "СВОДНЫЙ АКТ СВЕРКИ", r)
 	pdf.SetFont("Go", "B", 11)
 	pdf.MultiCell(reconciliationWidth, 5.5, report.groupName, "", "L", false)
 	pdf.SetFont("Go", "", 9)
-	pdf.Ln(2)
-	pdf.MultiCell(reconciliationWidth, 5, "Поставщик: "+r.seller.Name, "", "L", false)
-	pdf.Ln(5)
+	pdf.Ln(1)
+	pdf.MultiCell(reconciliationWidth, 4, "Поставщик: "+r.seller.Name, "", "L", false)
+	pdf.Ln(4)
 	columns := []float64{60, 31, 30, 30, 31}
 	header := func() {
-		drawReconciliationRow(pdf, []string{"Плательщик", "Сальдо на начало", "Начислено", "Зачтено оплат", "Сальдо на конец"}, columns, len(columns), "B", true)
-	}
-	if pdf.GetY()+30 > reconciliationBottom {
-		pdf.AddPage()
+		drawReconciliationRow(pdf, []string{"Плательщик", "Сальдо\nна начало", "Начислено", "Оплачено", "Сальдо\nна конец"}, columns, 1, "B", 2*reconciliationRowHeight, nil)
 	}
 	header()
-	balanceRow := func(name string, b reconciliationBalances, style string) {
-		pdf.SetFont("Go", style, 9)
-		height := max(9.0, float64(len(pdf.SplitText(name, columns[0]-4)))*4.5+4)
-		if pdf.GetY()+height > reconciliationBottom {
-			pdf.AddPage()
-			header()
+	balanceRow := func(name string, b reconciliationBalances, style string, reserve float64) {
+		drawReconciliationRow(pdf, []string{name, reconciliationMoney(b.opening), reconciliationMoney(b.debit), reconciliationMoney(b.credit), reconciliationMoney(b.closing)}, columns, 1, style, reserve, header)
+	}
+	for i, member := range report.members {
+		reserve := 0.0
+		if i == len(report.members)-1 {
+			reserve = reconciliationRowHeight + 13
 		}
-		drawReconciliationRow(pdf, []string{name, reconciliationMoney(b.opening), reconciliationMoney(b.debit), reconciliationMoney(b.credit), reconciliationMoney(b.closing)}, columns, 1, style, style == "B")
+		balanceRow(member.buyer.Name, member.reconciliationBalances, "", reserve)
 	}
-	for _, member := range report.members {
-		balanceRow(member.buyer.Name, member.reconciliationBalances, "")
-	}
-	balanceRow("Итого", report.total, "B")
-	pdf.Ln(4)
+	balanceRow("Итого", report.total, "B", 13)
+	pdf.Ln(3)
 	pdf.SetFont("Go", "", 9)
-	pdf.MultiCell(reconciliationWidth, 4.8, "Суммы в рублях. Положительное сальдо в пользу поставщика, отрицательное в пользу плательщика.", "", "L", false)
-	pdf.Ln(2)
-	pdf.MultiCell(reconciliationWidth, 4.8, "Акты с расшифровкой операций по каждому плательщику приведены на следующих страницах.", "", "L", false)
+	pdf.MultiCell(reconciliationWidth, 4.5, "Суммы в рублях. Положительное сальдо в пользу поставщика, отрицательное в пользу плательщика.", "", "L", false)
 }

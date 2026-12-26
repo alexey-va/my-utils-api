@@ -282,24 +282,37 @@ profile to enable it:
 - `BUSINESS_TELEGRAM_USER_ID` for the owner's Telegram numeric user ID.
 - `BUSINESS_WORKSPACE_OWNER_ID` for the existing business workspace owner UUID.
 
-In the bot, `/start` and `/menu` open the menu. OpenRouter uses
-`openai/gpt-6.1-sol` and receives an allowlisted projection of the ledger.
-The bot asks for any missing document parameters, then offers a one-use
-confirmation. A local invoice can be created or its existing PDF returned. A
-service act uses the existing invoice and adds no charge. The first successful
-generation stores the PDF on that invoice so it appears in the document check.
-An existing monthly PDF on a cumulative invoice can be retrieved for its
-explicit act month and contract.
-The reconciliation button opens the workspace's counterparty list, then a
-period picker and a one-use PDF confirmation. The act uses an inclusive date
-range and returns an unsigned PDF with opening balance, activity and closing
-balance. Older, unmatched and advance receipts are identified separately.
+In the bot, `/start` and `/menu` open the menu. The balance button reads the
+all-period ledger directly. It shows the invoice remainder, allocated payments,
+advances and receipts requiring review separately. The reconciliation picker
+also works without a model. Free-text requests use `openai/gpt-6.1-sol` with
+an allowlisted projection of the ledger. A group can be selected for balances
+and reconciliation. Billing requires one legal payer and one contract.
+
+The bot asks for missing parameters, then offers a one-use confirmation.
+It rechecks the template label, basis, line items and activity under the
+workspace lock before issuing a new invoice. A month covered by an issued
+cumulative invoice retrieves that original. A service act uses the confirmed
+invoice ID and adds no charge. An explicit monthly PDF wins over a saved
+invoice-period act. Without a monthly attachment, the bot never turns a
+multi-month total into a new monthly act. For a single month it can store
+an unsigned, unnumbered service act and labels the file accordingly.
+
+Both reconciliation paths use the same PDF as the private download route.
+The inclusive statement shows date, operation, debit and credit, from opening
+to closing balance, then the signature fields. Charges use confirmed current
+invoices and their service dates. Each allocated receipt appears once per
+payer, labelled from the bank's invoice reference when unambiguous. Allocation
+targets never replace the bank reference. Only a shared contract belongs in
+the heading. Coverage warnings and excluded amounts go to the owner's
+protected Telegram caption. No review notes appear in the PDF.
 Lease contract intake is available for discussion; generation requires an
 approved template. PDFs and financial messages are sent only to the owner's
 private chat using Telegram's protected content flag.
 
 A newly enabled bot establishes a baseline without sending old transactions.
-It checks for new external Tochka credits, attempts a bank refresh every 30
+It checks for new bank-confirmed external Tochka credits through today's
+Moscow date, attempts a bank refresh every 30
 minutes, and sends the weekly open-invoice report on Monday at 10:00 Moscow
 time. Redis stores delivery checkpoints. A lost delivery acknowledgement can
 cause a retry. The bot can deliver direct messages once the owner opens it and

@@ -183,15 +183,17 @@ type Workspace struct {
 	NextInvoiceNumber string             `json:"nextInvoiceNumber"`
 }
 type CreateInvoiceRequest struct {
-	CounterpartyID string     `json:"counterpartyId"`
-	TemplateID     string     `json:"templateId"`
-	Period         string     `json:"period"`
-	IssueDate      string     `json:"issueDate"`
-	DueDate        string     `json:"dueDate"`
-	Number         string     `json:"number"`
-	Basis          *string    `json:"basis"`
-	Items          []LineItem `json:"items"`
-	Provider       string     `json:"provider"`
+	// Set only by the private bot after it previews a catalog template.
+	ConfirmedTemplateLabel string     `json:"-"`
+	CounterpartyID         string     `json:"counterpartyId"`
+	TemplateID             string     `json:"templateId"`
+	Period                 string     `json:"period"`
+	IssueDate              string     `json:"issueDate"`
+	DueDate                string     `json:"dueDate"`
+	Number                 string     `json:"number"`
+	Basis                  *string    `json:"basis"`
+	Items                  []LineItem `json:"items"`
+	Provider               string     `json:"provider"`
 }
 type AllocateRequest struct {
 	InvoiceID   string `json:"invoiceId"`

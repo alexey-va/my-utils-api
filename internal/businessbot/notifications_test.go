@@ -44,7 +44,7 @@ func TestNotificationsBaselineFiltersAndRetriesNewPayments(t *testing.T) {
 	today := start.Format(time.DateOnly)
 	payment := func(id, name, classification, date string) business.PaymentView {
 		return business.PaymentView{
-			Payment:        business.Payment{ID: id, CounterpartyName: name, Date: date, AmountMinor: 124001, Source: "tochka"},
+			Payment:        business.Payment{ID: id, CounterpartyName: name, Date: date, AmountMinor: 124001, Source: "tochka", BankConfirmed: true},
 			Classification: classification,
 		}
 	}
@@ -71,7 +71,10 @@ func TestNotificationsBaselineFiltersAndRetriesNewPayments(t *testing.T) {
 			own.PayerINN = workspace.Seller.INN
 			manual := payment("manual", "Ручной платёж", "unclassified", today)
 			manual.Source = "manual"
+			imported := payment("imported", "Без подтверждения банка", "rental", today)
+			imported.BankConfirmed = false
 			workspace.Payments = append([]business.PaymentView{
+				imported, payment("future", "Будущий платёж", "rental", "2026-11-05"),
 				payment("unknown", "Новый отправитель", "unclassified", today),
 				payment("history", "Архив", "historical", today),
 				payment("outside", "Вне периода", "outside_period", today),
@@ -102,7 +105,7 @@ func TestNotificationsBaselineFiltersAndRetriesNewPayments(t *testing.T) {
 	if err := n.check(ctx, now); !errors.Is(err, sendError) || syncCalls != 2 || len(sent) != 1 {
 		t.Fatalf("arrival check = %v, syncs %d, sends %q", err, syncCalls, sent)
 	}
-	if !strings.Contains(sent[0], "ООО Север") || !strings.Contains(sent[0], "1240,01 ₽") || !strings.Contains(sent[0], "Сопоставлено со счетами") {
+	if sent[0] != "🟢 Поступило 1240,01 ₽\nООО Север · 04.11.2026\nВсё зачтено по счетам." {
 		t.Fatalf("known payment lacks reconciliation details: %q", sent[0])
 	}
 
@@ -116,7 +119,7 @@ func TestNotificationsBaselineFiltersAndRetriesNewPayments(t *testing.T) {
 	if err := restarted.check(ctx, now); err != nil || syncCalls != 2 || len(sent) != 2 {
 		t.Fatalf("restarted check = %v, syncs %d, sends %q", err, syncCalls, sent)
 	}
-	if !strings.Contains(sent[1], "Новый отправитель") || !strings.Contains(sent[1], "Проверьте назначение") {
+	if sent[1] != "🟡 Поступило 1240,01 ₽\nНовый отправитель · 04.11.2026\nПроверьте назначение платежа." {
 		t.Fatalf("unknown payment lacks review details: %q", sent[1])
 	}
 	now = now.Add(5 * time.Minute)
@@ -125,20 +128,34 @@ func TestNotificationsBaselineFiltersAndRetriesNewPayments(t *testing.T) {
 	}
 }
 
+func TestPaymentNoticeSeparatesAllocatedAdvanceAndReview(t *testing.T) {
+	payment := business.PaymentView{
+		Payment:        business.Payment{Date: "2026-12-01", AmountMinor: 12505},
+		AllocatedMinor: 10000, AdvanceMinor: 2000, UnallocatedMinor: 2505,
+	}
+	if got := paymentNotice(payment, "Альфа"); got != "🟡 Поступило 125,05 ₽\nАльфа · 01.12.2026\nЗачтено по счетам 100,00 ₽\nАванс 20,00 ₽\nТребует сверки 5,05 ₽" {
+		t.Fatalf("receipt split = %q", got)
+	}
+	payment.AllocatedMinor, payment.AdvanceMinor, payment.UnallocatedMinor = 0, 12505, 12505
+	if got := paymentNotice(payment, "Альфа"); got != "🟢 Поступило 125,05 ₽\nАльфа · 01.12.2026\nВся сумма — аванс." {
+		t.Fatalf("advance receipt = %q", got)
+	}
+}
+
 func TestNotificationsWeeklyScheduleAndPartialDelivery(t *testing.T) {
 	ctx := context.Background()
 	monday := time.Date(2026, 11, 9, 10, 0, 0, 0, notificationZone)
 	workspace := business.Workspace{
 		Bank:    business.Bank{CoverageStart: "2026-09-01", CoverageEnd: "2026-10-31", LastSyncedAt: "2026-10-31T17:42:00Z"},
-		Summary: business.Summary{UnallocatedMinor: 150},
+		Summary: business.Summary{UnallocatedMinor: 200, AdvanceMinor: 50},
 		Counterparties: []business.CounterpartyView{{
-			Counterparty: business.Counterparty{ID: "payer", Name: "ООО Север"},
+			Counterparty: business.Counterparty{ID: "payer", Name: "ООО Север", Templates: []business.InvoiceTemplate{{ID: "store", Label: "Склад"}}},
 		}},
 	}
-	for index := range 45 {
+	for index := range 65 {
 		invoice := business.InvoiceView{
 			Invoice: business.Invoice{
-				ID: fmt.Sprint(index), Number: fmt.Sprint(index), CounterpartyID: "payer",
+				ID: fmt.Sprint(index), Number: fmt.Sprint(index), CounterpartyID: "payer", TemplateID: "store",
 				Period: "2026-10", IsCurrent: true,
 			},
 			OutstandingMinor: 12300,
@@ -157,6 +174,9 @@ func TestNotificationsWeeklyScheduleAndPartialDelivery(t *testing.T) {
 			invoice.Number, invoice.OutstandingMinor = "paid", 0
 		}
 		workspace.Invoices = append(workspace.Invoices, invoice)
+		if invoice.IsCurrent {
+			workspace.Summary.OutstandingMinor += invoice.OutstandingMinor
+		}
 	}
 	n := newTestNotifications(t, &workspace)
 	n.syncBank = func(context.Context, string) (business.Bank, error) {
@@ -196,9 +216,9 @@ func TestNotificationsWeeklyScheduleAndPartialDelivery(t *testing.T) {
 	}
 	report := strings.Join(sent, "\n")
 	for _, want := range []string{
-		"2026-09-01 — 2026-10-31", "31.10.2026 20:42 МСК", "Банк отключён",
-		"ООО Север", "123,00 ₽", "платёж не сопоставлен", "частичная оплата",
-		"2026-11", "период выписки покрыт не полностью", "выставление требует проверки", "Есть платежи, требующие сверки",
+		"🟡 Счета на 09.11.2026", "01.09.2026 — 31.10.2026", "31.10.2026 20:42 МСК", "Банк отключён",
+		"Остаток по счетам 7749,00 ₽", "123,00 ₽", "платёж не сопоставлен", "частичная оплата",
+		"11.2026", "неполная выписка", "проверьте выставление", "Проверьте поступления на 1,50 ₽",
 	} {
 		if !strings.Contains(report, want) {
 			t.Errorf("report missing %q", want)
@@ -210,6 +230,9 @@ func TestNotificationsWeeklyScheduleAndPartialDelivery(t *testing.T) {
 		}
 	}
 	for _, page := range sent {
+		if strings.Count(page, "ООО Север · Склад") != 1 {
+			t.Errorf("missing or repeated payer and contract on page %q", page)
+		}
 		if len(page) > maxReportPageBytes {
 			t.Errorf("page has %d bytes", len(page))
 		}
@@ -221,7 +244,15 @@ func TestNotificationsWeeklyScheduleAndPartialDelivery(t *testing.T) {
 	if err := restarted.check(ctx, monday.AddDate(0, 0, 7)); err != nil || len(sent) != len(wantPages)+1 {
 		t.Fatalf("following-week check = %v, sends %d", err, len(sent))
 	}
-	if !strings.Contains(sent[len(sent)-1], "открытых счетов нет") {
+	if last := sent[len(sent)-1]; !strings.Contains(last, "открытых счетов нет") || !strings.Contains(last, "Проверьте поступления на 1,50 ₽") {
 		t.Fatalf("following week used stale invoice data: %q", sent[len(sent)-1])
+	}
+}
+
+func TestReportRedactsBankError(t *testing.T) {
+	workspace := business.Workspace{Bank: business.Bank{Connected: true, Error: "private-upstream-error"}}
+	got := weeklyReportPages(workspace, time.Date(2026, 11, 9, 10, 0, 0, 0, notificationZone), false)[0]
+	if strings.Contains(got, workspace.Bank.Error) || strings.Count(got, "🟡") != 1 || !strings.Contains(got, "Не удалось обновить выписку") {
+		t.Fatalf("unexpected bank warning %q", got)
 	}
 }

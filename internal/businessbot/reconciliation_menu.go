@@ -12,7 +12,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/alexey-va/my-utils-api/internal/business"
 	"github.com/google/uuid"
 )
 
@@ -59,10 +58,10 @@ func (t *Telegram) startReconciliation(ctx context.Context) error {
 	t.history, t.pending, t.reconciliation = nil, nil, nil
 	workspace, err := t.service.Workspace(ctx, t.owner, "", "")
 	if err != nil {
-		return t.reply(ctx, "Не удалось загрузить контрагентов. Попробуйте ещё раз.", "Повторить:reconciliation;Меню:menu")
+		return t.reply(ctx, "🔴 Не удалось загрузить список плательщиков.", "Повторить:reconciliation;Меню:menu")
 	}
 	if len(workspace.Counterparties) == 0 {
-		return t.reply(ctx, "В рабочей области пока нет контрагентов.", menuKeyboard())
+		return t.reply(ctx, "В реестре пока нет плательщиков.", menuKeyboard())
 	}
 	menu := &reconciliationMenu{groups: make(map[string][]catalogChoice)}
 	groupsByParty := make(map[string]catalogChoice)
@@ -110,16 +109,18 @@ func (t *Telegram) reconciliationParties(ctx context.Context) error {
 	if end < len(choices) {
 		navigation = append(navigation, "Следующие:"+prefix+"page:"+strconv.FormatInt(int64(menu.page+1), 36))
 	}
-	text := "Акт сверки\nВыберите контрагента."
-	if menu.groupID != "" {
-		text = "Акт сверки\n" + limitText(choices[0].Name, 160) + "\n\nВыберите все договоры или отдельного контрагента."
-	}
+	text := "Акт сверки"
 	if len(navigation) > 0 {
-		text += fmt.Sprintf("\nСтраница %d из %d.", menu.page+1, (len(choices)+reconciliationPageSize-1)/reconciliationPageSize)
+		text += fmt.Sprintf(" · %d из %d", menu.page+1, (len(choices)+reconciliationPageSize-1)/reconciliationPageSize)
 		rows = append(rows, strings.Join(navigation, ","))
 	}
 	if menu.groupID != "" {
+		text += " · " + limitText(choices[0].Name, 160) + "\nВсе договоры или один плательщик?"
 		rows = append(rows, "Назад:"+prefix+"back")
+	} else if len(menu.groups) > 0 {
+		text += "\nВыберите плательщика или группу."
+	} else {
+		text += "\nВыберите плательщика."
 	}
 	rows = append(rows, "Отмена:"+prefix+"cancel")
 	return t.reconciliationMessage(ctx, menu, text, strings.Join(rows, ";"))
@@ -129,8 +130,8 @@ func (t *Telegram) reconciliationPeriods(ctx context.Context) error {
 	menu := t.reconciliation
 	prefix := menu.screen("periods")
 	t.pending = nil
-	text := "Акт сверки\n" + limitText(menu.selectionName(menu.selected.Name), 160) + "\n\nВыберите период. Текущий месяц и год — по сегодня."
-	buttons := "Прошлый месяц:" + prefix + "period:previous;Текущий месяц:" + prefix + "period:current;С начала года:" + prefix + "period:year;Свой период:" + prefix + "period:custom;Назад:" + prefix + "back,Отмена:" + prefix + "cancel"
+	text := "Акт сверки · " + limitText(menu.selectionName(menu.selected.Name), 160) + "\nЗа какой период?"
+	buttons := "Прошлый месяц:" + prefix + "period:previous,С начала месяца:" + prefix + "period:current;С начала года:" + prefix + "period:year,Свой период:" + prefix + "period:custom;Назад:" + prefix + "back,Отмена:" + prefix + "cancel"
 	return t.reconciliationMessage(ctx, menu, text, buttons)
 }
 
@@ -138,12 +139,14 @@ func (t *Telegram) reconciliationCustomPeriod(ctx context.Context, problem strin
 	menu := t.reconciliation
 	prefix := menu.screen("range")
 	t.pending = nil
-	text := "Акт сверки\n" + limitText(menu.selectionName(menu.selected.Name), 160) + "\n\n"
+	text := "Акт сверки · " + limitText(menu.selectionName(menu.selected.Name), 160) + "\n"
 	if problem != "" {
-		text += problem + "\n\n"
+		text += "🟡 " + problem
+	} else {
+		text += "Пришлите обе даты одним сообщением."
 	}
 	from, to, _ := reconciliationPeriod("previous", time.Now())
-	text += "Пришлите начальную и конечную даты одним сообщением в формате ДД.ММ.ГГГГ ДД.ММ.ГГГГ.\nПример периода — " + reconciliationDisplayDate(from) + " " + reconciliationDisplayDate(to) + ".\nОбе даты входят в период."
+	text += "\nНапример, " + displayDate(from) + " " + displayDate(to)
 	return t.reconciliationMessage(ctx, menu, text, "Назад:"+prefix+"back,Отмена:"+prefix+"cancel")
 }
 
@@ -156,7 +159,7 @@ func (t *Telegram) reconciliationCallback(ctx context.Context, callback string) 
 	switch {
 	case len(parts) == 3 && parts[2] == "cancel":
 		t.pending, t.reconciliation = nil, nil
-		return t.reconciliationMessage(ctx, menu, "Запрос отменён.", menuKeyboard())
+		return t.reconciliationMessage(ctx, menu, "Отменено.", menuKeyboard())
 	case len(parts) == 3 && parts[2] == "back":
 		switch menu.step {
 		case "parties":
@@ -209,18 +212,18 @@ func (t *Telegram) reconciliationRange(ctx context.Context, input string) error 
 		values = []string{values[0], values[2]}
 	}
 	if len(values) != 2 {
-		return t.reconciliationCustomPeriod(ctx, "Укажите обе даты периода.")
+		return t.reconciliationCustomPeriod(ctx, "Укажите обе даты.")
 	}
 	for i, value := range values {
 		if validCalendarValue("02.01.2006", value) {
 			date, _ := time.Parse("02.01.2006", value)
 			values[i] = date.Format(time.DateOnly)
 		} else if !validCalendarValue(time.DateOnly, value) {
-			return t.reconciliationCustomPeriod(ctx, "Проверьте даты. Например, 31 февраля не существует.")
+			return t.reconciliationCustomPeriod(ctx, "Проверьте даты.")
 		}
 	}
 	if values[0] > values[1] {
-		return t.reconciliationCustomPeriod(ctx, "Конечная дата должна быть не раньше начальной.")
+		return t.reconciliationCustomPeriod(ctx, "Дата начала позже даты окончания.")
 	}
 	return t.prepareReconciliation(ctx, values[0], values[1])
 }
@@ -229,7 +232,7 @@ func (t *Telegram) prepareReconciliation(ctx context.Context, from, to string) e
 	menu := t.reconciliation
 	choice, err := t.currentReconciliationChoice(ctx, menu)
 	if err != nil {
-		return t.reply(ctx, "Не удалось проверить данные контрагента. Выберите период ещё раз или откройте меню.", "Акт сверки:reconciliation;Меню:menu")
+		return t.reply(ctx, "🔴 Не удалось проверить плательщика. Откройте сверку заново.", "Акт сверки:reconciliation;Меню:menu")
 	}
 	if choice.ID == "" {
 		return t.reconciliationSelectionChanged(ctx, menu)
@@ -238,7 +241,7 @@ func (t *Telegram) prepareReconciliation(ctx context.Context, from, to string) e
 	prefix := menu.screen("confirm")
 	t.pending, t.pendingID, t.pendingUntil = draft, uuid.NewString(), menu.until
 	buttons := "Сформировать PDF:confirm:" + t.pendingID + ";Назад:" + prefix + "back,Отмена:cancel:" + t.pendingID
-	return t.reconciliationMessage(ctx, menu, reconciliationSummary(draft)+"\n\nПодтвердите формирование неподписанного PDF.", buttons)
+	return t.reconciliationMessage(ctx, menu, draft.reply(), buttons)
 }
 
 func (t *Telegram) currentReconciliationChoice(ctx context.Context, menu *reconciliationMenu) (catalogChoice, error) {
@@ -247,11 +250,10 @@ func (t *Telegram) currentReconciliationChoice(ctx context.Context, menu *reconc
 		return catalogChoice{}, err
 	}
 	if menu.groupID != "" {
-		i := slices.IndexFunc(workspace.TenantGroups, func(group business.TenantGroup) bool { return group.ID == menu.groupID })
-		if i < 0 {
+		group := findGroup(workspace, menu.groupID)
+		if group == nil {
 			return catalogChoice{}, nil
 		}
-		group := workspace.TenantGroups[i]
 		if menu.selected.ID == group.ID {
 			members := menu.groups[group.ID][1:]
 			if len(members) != len(group.CounterpartyIDs) {
@@ -276,15 +278,15 @@ func (t *Telegram) currentReconciliationChoice(ctx context.Context, menu *reconc
 
 func (t *Telegram) reconciliationSelectionChanged(ctx context.Context, menu *reconciliationMenu) error {
 	t.pending, t.reconciliation = nil, nil
-	text := "Контрагент больше не найден в рабочей области. Откройте список заново."
+	text := "🟡 Плательщика больше нет в реестре. Откройте список заново."
 	if menu.groupID != "" {
-		text = "Состав группы изменился. Откройте список заново."
+		text = "🟡 Состав группы изменился. Откройте список заново."
 	}
 	return t.reconciliationMessage(ctx, menu, text, "Акт сверки:reconciliation;Меню:menu")
 }
 
 func (t *Telegram) staleReconciliation(ctx context.Context) error {
-	return t.reply(ctx, "Эта кнопка устарела. Продолжите в последнем сообщении или откройте акт сверки заново.", "Акт сверки:reconciliation;Меню:menu")
+	return t.reply(ctx, "🟡 Кнопка устарела. Откройте сверку заново.", "Акт сверки:reconciliation;Меню:menu")
 }
 
 func (t *Telegram) reconciliationMessage(ctx context.Context, menu *reconciliationMenu, text, buttons string) error {
@@ -322,13 +324,21 @@ func reconciliationPeriod(period string, now time.Time) (string, string, bool) {
 	return from.Format(time.DateOnly), to.Format(time.DateOnly), true
 }
 
-func reconciliationSummary(draft *Draft) string {
-	return "Акт сверки\n" + limitText(draft.CounterpartyName, 160) + "\nС " + reconciliationDisplayDate(draft.From) + " по " + reconciliationDisplayDate(draft.To) + " включительно."
+func reconciliationSummary(draft *Draft, status string) string {
+	return "Акт сверки · " + status + "\n" + limitText(draft.CounterpartyName, 160) + "\n" +
+		displayDate(draft.From) + " — " + displayDate(draft.To) + " включительно"
 }
 
-func reconciliationDisplayDate(value string) string {
-	date, _ := time.Parse(time.DateOnly, value)
-	return date.Format("02.01.2006")
+func displayDate(value string) string {
+	layout, display := time.DateOnly, "02.01.2006"
+	if len(value) == len(monthLayout) {
+		layout, display = monthLayout, "01.2006"
+	}
+	date, err := time.Parse(layout, value)
+	if err != nil {
+		return value
+	}
+	return date.Format(display)
 }
 
 func reconciliationButtonLabel(name string) string {
@@ -347,7 +357,7 @@ func reconciliationButtonLabel(name string) string {
 		return r
 	}, strings.Join(strings.Fields(name), " "))
 	if name == "" {
-		return "Контрагент без названия"
+		return "Без названия"
 	}
 	if utf8.RuneCountInString(name) > 56 {
 		return limitText(name, 55) + "…"
