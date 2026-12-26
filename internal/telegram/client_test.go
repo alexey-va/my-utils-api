@@ -3,9 +3,11 @@ package telegram
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -35,6 +37,122 @@ func TestSendHTMLMessageUsesTelegramContract(t *testing.T) {
 	if !ok || len(markup["inline_keyboard"].([]any)) != 1 {
 		t.Fatalf("markup = %#v", request["reply_markup"])
 	}
+}
+
+func TestProtectedMessagesUseTelegramContract(t *testing.T) {
+	t.Parallel()
+	const buttons = "Next:page:2"
+	limitHTML := "<b>" + strings.Repeat("я", messageMaxLength-len("<b></b>")) + "</b>"
+	for _, test := range []struct {
+		name      string
+		text      string
+		parseMode any
+		send      func(*Client, context.Context, int64, string, string) (int, error)
+	}{
+		{name: "HTML at limit", text: limitHTML, parseMode: "HTML", send: (*Client).SendProtectedHTMLMessage},
+		{name: "plain text", text: "<b>Компания & партнёры</b>", send: (*Client).SendProtectedMessage},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := newTelegramPayloadTestClient(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/botsecret/sendMessage" {
+					t.Fatalf("request = %s %s", r.Method, r.URL.Path)
+				}
+				var request map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					t.Fatal(err)
+				}
+				if request["text"] != test.text || request["parse_mode"] != test.parseMode ||
+					request["chat_id"] != float64(42) || request["protect_content"] != true {
+					t.Fatal("sendMessage changed the text, parse mode, chat, or content protection")
+				}
+				preview, ok := request["link_preview_options"].(map[string]any)
+				if !ok || preview["is_disabled"] != true {
+					t.Fatalf("link_preview_options = %#v", request["link_preview_options"])
+				}
+				wantMarkup := map[string]any{"inline_keyboard": []any{[]any{map[string]any{"text": "Next", "callback_data": "page:2"}}}}
+				if !reflect.DeepEqual(request["reply_markup"], wantMarkup) {
+					t.Fatalf("reply_markup = %#v", request["reply_markup"])
+				}
+				_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":123}}`))
+			})
+			if id, err := test.send(client, context.Background(), 42, test.text, buttons); id != 123 || err != nil {
+				t.Fatalf("message ID = %d, error = %v", id, err)
+			}
+		})
+	}
+}
+
+func TestSendProtectedDocumentWithButtonsUsesMultipart(t *testing.T) {
+	t.Parallel()
+	const caption = "<Акт> & приложение"
+	client := newTelegramPayloadTestClient(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/botsecret/sendDocument" {
+			t.Fatalf("request = %s %s", r.Method, r.URL.Path)
+		}
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			t.Fatal(err)
+		}
+		if r.FormValue("chat_id") != "42" || r.FormValue("protect_content") != "true" || r.FormValue("caption") != caption {
+			t.Fatalf("form fields = %#v", r.MultipartForm.Value)
+		}
+		if _, present := r.MultipartForm.Value["parse_mode"]; present {
+			t.Fatal("caption must be plain text")
+		}
+		var markup inlineMarkup
+		if err := json.Unmarshal([]byte(r.FormValue("reply_markup")), &markup); err != nil {
+			t.Fatal(err)
+		}
+		wantRows := [][]InlineButton{{{Text: "Menu", CallbackData: "menu"}}, {{Text: "Back", CallbackData: "back"}}}
+		if !reflect.DeepEqual(markup.InlineKeyboard, wantRows) {
+			t.Fatalf("reply_markup = %#v", markup)
+		}
+		file, header, err := r.FormFile("document")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		data, err := io.ReadAll(file)
+		if err != nil || string(data) != "pdf bytes" || header.Filename != "report.pdf" || header.Header.Get("Content-Type") != "application/pdf" {
+			t.Fatalf("file = %s (%s), data = %q, error = %v", header.Filename, header.Header.Get("Content-Type"), data, err)
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":123}}`))
+	})
+	if err := client.SendProtectedDocumentWithButtons(context.Background(), 42, []byte("pdf bytes"), "../report.pdf", "application/pdf", caption, "Menu:menu;Back:back"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProtectedHTMLAndDocumentRejectInvalidPayloadsBeforeRequest(t *testing.T) {
+	t.Parallel()
+	client := newTelegramPayloadTestClient(func(_ http.ResponseWriter, r *http.Request) {
+		t.Fatalf("unexpected Telegram request: %s %s", r.Method, r.URL.Path)
+	})
+	ctx := context.Background()
+	oversized := "<b>" + strings.Repeat("я", messageMaxLength-len("<b></b>")+1) + "</b>"
+	if id, err := client.SendProtectedHTMLMessage(ctx, 42, oversized, ""); id != 0 || err == nil {
+		t.Fatalf("oversized HTML returned ID %d and error %v", id, err)
+	}
+	if id, err := client.SendProtectedHTMLMessage(ctx, 42, "<b>title</b>", "invalid button"); id != 0 || err == nil {
+		t.Fatalf("invalid HTML keyboard returned ID %d and error %v", id, err)
+	}
+	if err := client.SendProtectedDocumentWithButtons(ctx, 42, []byte("pdf bytes"), "report.pdf", "application/pdf", "Caption", "Menu:"+strings.Repeat("я", 33)); err == nil {
+		t.Fatal("expected oversized callback data to be rejected")
+	}
+}
+
+func newTelegramPayloadTestClient(handler http.HandlerFunc) *Client {
+	client := NewClient("secret", "https://api.telegram.invalid", nil)
+	client.http.Transport = telegramPayloadTestTransport(handler)
+	return client
+}
+
+type telegramPayloadTestTransport http.HandlerFunc
+
+func (handle telegramPayloadTestTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	defer request.Body.Close()
+	response := httptest.NewRecorder()
+	handle(response, request)
+	return response.Result(), nil
 }
 
 func TestProtectedCredentialDeliverySetsTelegramProtection(t *testing.T) {

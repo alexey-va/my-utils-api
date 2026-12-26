@@ -224,8 +224,9 @@ type ImportResult struct {
 }
 type File struct {
 	Document
-	Data        []byte
-	ReviewNotes []string `json:"-"`
+	Data              []byte
+	ReviewNotes       []string `json:"-"`
+	StatementRevision string   `json:"-"`
 }
 type Coverage struct {
 	From string `json:"from"`

@@ -67,6 +67,9 @@ func configureBusinessTelegram(cfg config.Config, proxy *url.URL, users *store.U
 	client := telegram.NewClient(token, "https://api.telegram.org", proxy)
 	assistant := businessbot.NewAssistant(model, service)
 	dispatcher := businessbot.NewTelegram(owner.String(), userID, ready, client, service, assistant)
+	if os.Getenv("BUSINESS_GMAIL_DRAFTS") == "1" {
+		dispatcher.EnableGmailDrafts()
+	}
 	runner := telegram.NewRunner(client, dispatcher, true)
 	notifications := businessbot.NewNotifications(service, redisClient, owner.String(), dispatcher.Send, ready, paymentPush)
 	return runner, notifications, nil

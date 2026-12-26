@@ -82,8 +82,8 @@ func TestPaymentPushUsesRefreshedReceiptsIndependentlyOfTelegram(t *testing.T) {
 				return phoneErr
 			}
 			received[device.ID] = append(received[device.ID], id)
-			if !strings.Contains(notice.Title, "77,77 ₽ · Новый плательщик") || !strings.Contains(notice.Body, "Остаток плательщика неизвестен") ||
-				!strings.Contains(notice.Body, "Требует сверки 77,77 ₽") {
+			if !strings.Contains(notice.Title, "77,77\u00a0₽ · Новый плательщик") || !strings.Contains(notice.Body, "Остаток плательщика неизвестен") ||
+				!strings.Contains(notice.Body, "Требует сверки 77,77\u00a0₽") {
 				t.Errorf("unexpected unmatched receipt: %#v", notice)
 			}
 			return nil
@@ -123,11 +123,11 @@ func TestPushNoticeItemizesReceiptAndUsesPayerBalance(t *testing.T) {
 		},
 	}
 	notice := pushPaymentNotice(payment, party, invoices)
-	if !strings.Contains(notice.Title, "200,00 ₽ · ООО Север") {
+	if !strings.Contains(notice.Title, "200\u00a0₽ · ООО Север") {
 		t.Fatalf("title = %q", notice.Title)
 	}
-	for _, want := range []string{"Зачтено по счетам 150,00 ₽", "Остаток по счетам 410,00 ₽", "Аванс 25,00 ₽", "Требует сверки 25,00 ₽",
-		"№17 (2026-10) — 100,00 ₽, счёт закрыт", "№18 (2026-11) — 50,00 ₽."} {
+	for _, want := range []string{"Зачтено по счетам 150\u00a0₽", "Остаток по счетам 410\u00a0₽", "Аванс 25\u00a0₽", "Требует сверки 25\u00a0₽",
+		"№17 (2026-10) — 100\u00a0₽, счёт закрыт", "№18 (2026-11) — 50\u00a0₽."} {
 		if !strings.Contains(notice.Body, want) {
 			t.Errorf("notice missing %q in %q", want, notice.Body)
 		}
@@ -136,7 +136,7 @@ func TestPushNoticeItemizesReceiptAndUsesPayerBalance(t *testing.T) {
 		t.Errorf("receipt claims %d invoice closures", count)
 	}
 	party.UnreviewedCount = 1
-	if body := pushPaymentNotice(payment, party, invoices).Body; !strings.Contains(body, "По реестру осталось 410,00 ₽, сверка не завершена.") {
+	if body := pushPaymentNotice(payment, party, invoices).Body; !strings.Contains(body, "По реестру осталось 410\u00a0₽, сверка не завершена.") {
 		t.Errorf("unreviewed balance lacks its qualification: %q", body)
 	}
 }

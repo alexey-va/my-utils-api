@@ -105,7 +105,7 @@ func TestNotificationsBaselineFiltersAndRetriesNewPayments(t *testing.T) {
 	if err := n.check(ctx, now); !errors.Is(err, sendError) || syncCalls != 2 || len(sent) != 1 {
 		t.Fatalf("arrival check = %v, syncs %d, sends %q", err, syncCalls, sent)
 	}
-	if sent[0] != "🟢 Поступило 1240,01 ₽\nООО Север · 04.11.2026\nВсё зачтено по счетам." {
+	if sent[0] != "🟢 Поступило 1\u00a0240,01\u00a0₽\nООО Север · 04.11.2026\nВсё зачтено по счетам." {
 		t.Fatalf("known payment lacks reconciliation details: %q", sent[0])
 	}
 
@@ -119,7 +119,7 @@ func TestNotificationsBaselineFiltersAndRetriesNewPayments(t *testing.T) {
 	if err := restarted.check(ctx, now); err != nil || syncCalls != 2 || len(sent) != 2 {
 		t.Fatalf("restarted check = %v, syncs %d, sends %q", err, syncCalls, sent)
 	}
-	if sent[1] != "🟡 Поступило 1240,01 ₽\nНовый отправитель · 04.11.2026\nПроверьте назначение платежа." {
+	if sent[1] != "🟡 Поступило 1\u00a0240,01\u00a0₽\nНовый отправитель · 04.11.2026\nПроверьте назначение платежа." {
 		t.Fatalf("unknown payment lacks review details: %q", sent[1])
 	}
 	now = now.Add(5 * time.Minute)
@@ -133,11 +133,11 @@ func TestPaymentNoticeSeparatesAllocatedAdvanceAndReview(t *testing.T) {
 		Payment:        business.Payment{Date: "2026-12-01", AmountMinor: 12505},
 		AllocatedMinor: 10000, AdvanceMinor: 2000, UnallocatedMinor: 2505,
 	}
-	if got := paymentNotice(payment, "Альфа"); got != "🟡 Поступило 125,05 ₽\nАльфа · 01.12.2026\nЗачтено по счетам 100,00 ₽\nАванс 20,00 ₽\nТребует сверки 5,05 ₽" {
+	if got := paymentNotice(payment, "Альфа"); got != "🟡 Поступило 125,05\u00a0₽\nАльфа · 01.12.2026\nЗачтено по счетам 100\u00a0₽\nАванс 20\u00a0₽\nТребует сверки 5,05\u00a0₽" {
 		t.Fatalf("receipt split = %q", got)
 	}
 	payment.AllocatedMinor, payment.AdvanceMinor, payment.UnallocatedMinor = 0, 12505, 12505
-	if got := paymentNotice(payment, "Альфа"); got != "🟢 Поступило 125,05 ₽\nАльфа · 01.12.2026\nВся сумма — аванс." {
+	if got := paymentNotice(payment, "Альфа"); got != "🟢 Поступило 125,05\u00a0₽\nАльфа · 01.12.2026\nВся сумма — аванс." {
 		t.Fatalf("advance receipt = %q", got)
 	}
 }
@@ -217,8 +217,8 @@ func TestNotificationsWeeklyScheduleAndPartialDelivery(t *testing.T) {
 	report := strings.Join(sent, "\n")
 	for _, want := range []string{
 		"🟡 Счета на 09.11.2026", "01.09.2026 — 31.10.2026", "31.10.2026 20:42 МСК", "Банк отключён",
-		"Остаток по счетам 7749,00 ₽", "123,00 ₽", "платёж не сопоставлен", "частичная оплата",
-		"11.2026", "неполная выписка", "проверьте выставление", "Проверьте поступления на 1,50 ₽",
+		"Остаток по счетам 7\u00a0749\u00a0₽", "123\u00a0₽", "платёж не сопоставлен", "частичная оплата",
+		"11.2026", "неполная выписка", "проверьте выставление", "Проверьте поступления на 1,50\u00a0₽",
 	} {
 		if !strings.Contains(report, want) {
 			t.Errorf("report missing %q", want)
@@ -244,7 +244,7 @@ func TestNotificationsWeeklyScheduleAndPartialDelivery(t *testing.T) {
 	if err := restarted.check(ctx, monday.AddDate(0, 0, 7)); err != nil || len(sent) != len(wantPages)+1 {
 		t.Fatalf("following-week check = %v, sends %d", err, len(sent))
 	}
-	if last := sent[len(sent)-1]; !strings.Contains(last, "открытых счетов нет") || !strings.Contains(last, "Проверьте поступления на 1,50 ₽") {
+	if last := sent[len(sent)-1]; !strings.Contains(last, "открытых счетов нет") || !strings.Contains(last, "Проверьте поступления на 1,50\u00a0₽") {
 		t.Fatalf("following week used stale invoice data: %q", sent[len(sent)-1])
 	}
 }

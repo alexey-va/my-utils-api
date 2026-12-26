@@ -400,5 +400,21 @@ func notificationLabel(text string) string {
 }
 
 func notificationAmount(minor int64) string {
-	return fmt.Sprintf("%d,%02d ₽", minor/100, minor%100)
+	rubles, kopecks := minor/100, minor%100
+	sign := ""
+	if minor < 0 {
+		sign, rubles, kopecks = "-", -rubles, -kopecks
+	}
+	amount := groupRubles(strconv.FormatInt(rubles, 10))
+	if kopecks != 0 {
+		amount += fmt.Sprintf(",%02d", kopecks)
+	}
+	return sign + amount + "\u00a0₽"
+}
+
+func groupRubles(digits string) string {
+	for i := len(digits) - 3; i > 0; i -= 3 {
+		digits = digits[:i] + "\u00a0" + digits[i:]
+	}
+	return digits
 }

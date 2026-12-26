@@ -47,18 +47,44 @@ type reconciliationReport struct {
 	notes     []string
 }
 
+func (s *Service) reconciliationReport(ctx context.Context, owner, party, from, to string) (reconciliationReport, error) {
+	if !validID(party) || !validDate(from) || !validDate(to) || from > to {
+		return reconciliationReport{}, invalid("Выберите контрагента и корректные даты сверки")
+	}
+	current, err := s.load(ctx, owner)
+	if err != nil {
+		return reconciliationReport{}, err
+	}
+	return buildReconciliationReport(current, party, from, to, s.now())
+}
+
+// Fingerprint the displayed statement, excluding the PDF creation timestamp.
+// Always use the same report that went into the owner's preview.
+func (report reconciliationReport) revision() string {
+	h := sha256.New()
+	fmt.Fprintf(h, "%q\n", report.groupName)
+	for _, m := range report.members {
+		fmt.Fprintf(h, "%q %v\n", []string{m.buyer.ID, m.buyer.Name, m.buyer.INN, m.seller.Name, m.seller.INN, m.from, m.to, m.basis}, m.reconciliationBalances)
+		for _, row := range m.rows {
+			fmt.Fprintf(h, "%q %d %d\n", []string{row.date, row.id, row.description, row.basis}, row.debit, row.credit)
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (s *Service) ReconciliationRevision(ctx context.Context, owner, party, from, to string) (string, error) {
+	report, err := s.reconciliationReport(ctx, owner, party, from, to)
+	if err != nil {
+		return "", err
+	}
+	return report.revision(), nil
+}
+
 // ReconciliationPDF is a read-only projection of this owner's current ledger.
 // Payment dates determine the statement period; allocations supply the evidence
 // of settlement. An invoice and its attached service act are one receivable.
 func (s *Service) ReconciliationPDF(ctx context.Context, owner, party, from, to string) (File, error) {
-	if !validID(party) || !validDate(from) || !validDate(to) || from > to {
-		return File{}, invalid("Выберите контрагента и корректные даты сверки")
-	}
-	current, err := s.load(ctx, owner)
-	if err != nil {
-		return File{}, err
-	}
-	report, err := buildReconciliationReport(current, party, from, to, s.now())
+	report, err := s.reconciliationReport(ctx, owner, party, from, to)
 	if err != nil {
 		return File{}, err
 	}
@@ -75,7 +101,7 @@ func (s *Service) ReconciliationPDF(ctx context.Context, owner, party, from, to 
 	return File{Document: Document{
 		ID: "reconciliation-" + sha, Kind: "other", Filename: title + " " + from + "_" + to + ".pdf",
 		MIMEType: "application/pdf", Size: len(data), SHA256: sha,
-	}, Data: data, ReviewNotes: report.notes}, nil
+	}, Data: data, ReviewNotes: report.notes, StatementRevision: report.revision()}, nil
 }
 
 func buildReconciliationReport(s state, party, from, to string, generatedAt time.Time) (reconciliationReport, error) {
@@ -166,7 +192,7 @@ func buildPartyReconciliation(s state, buyer Counterparty, from, to string, gene
 		}
 		coverageFrom = min(coverageFrom, invoice.IssueDate)
 		bases[strings.TrimSpace(invoice.Basis)] = true
-		description := "Начисление за " + reconciliationPeriod(invoice) + " по счёту № " + invoice.Number
+		description := "Начисление за " + invoice.ServicePeriodLabel() + " по счёту № " + invoice.Number
 		add(reconciliationRow{date: invoice.IssueDate, id: "0-" + invoice.ID, description: description, debit: invoice.AmountMinor, basis: invoice.Basis})
 	}
 	unidentified := false
@@ -257,7 +283,8 @@ func buildPartyReconciliation(s state, buyer Counterparty, from, to string, gene
 	return r
 }
 
-func reconciliationPeriod(invoice Invoice) string {
+// ServicePeriodLabel uses the actual service dates, including partial months.
+func (invoice Invoice) ServicePeriodLabel() string {
 	scope := invoiceScope(invoice)
 	if !scope.wholeMonths() {
 		return reconciliationDate(scope.start) + "–" + reconciliationDate(scope.end)

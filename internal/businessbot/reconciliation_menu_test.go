@@ -27,10 +27,19 @@ func (s *reconciliationMenuService) Workspace(_ context.Context, owner, period, 
 func (s *reconciliationMenuService) ReconciliationPDF(_ context.Context, owner, party, from, to string) (business.File, error) {
 	s.generated = append(s.generated, [4]string{owner, party, from, to})
 	return business.File{
-		Document:    business.Document{Filename: "reconciliation.pdf", MIMEType: "application/pdf"},
-		Data:        []byte("%PDF-synthetic"),
-		ReviewNotes: []string{"Полная банковская выписка не подтверждена."},
+		StatementRevision: s.fixtureRevision(),
+		Document:          business.Document{Filename: "reconciliation.pdf", MIMEType: "application/pdf"},
+		Data:              []byte("%PDF-synthetic"),
+		ReviewNotes:       []string{"Полная банковская выписка не подтверждена."},
 	}, nil
+}
+
+func (s *reconciliationMenuService) fixtureRevision() string {
+	return fmt.Sprintf("%v %v", s.workspace.TenantGroups, s.workspace.Payments)
+}
+
+func (s *reconciliationMenuService) ReconciliationRevision(context.Context, string, string, string, string) (string, error) {
+	return s.fixtureRevision(), nil
 }
 
 type reconciliationMenuMessage struct {
@@ -40,10 +49,21 @@ type reconciliationMenuMessage struct {
 }
 
 type reconciliationMenuSender struct {
-	t        *testing.T
-	messages []reconciliationMenuMessage
-	pdfs     int
-	caption  string
+	t               *testing.T
+	messages        []reconciliationMenuMessage
+	pdfs            int
+	caption         string
+	documentButtons string
+	expectedPDF     []byte
+}
+
+func (s *reconciliationMenuSender) SendProtectedHTMLMessage(ctx context.Context, chatID int64, text, buttons string) (int, error) {
+	return s.SendProtectedMessage(ctx, chatID, text, buttons)
+}
+
+func (s *reconciliationMenuSender) SendProtectedDocumentWithButtons(ctx context.Context, chatID int64, data []byte, filename, mimeType, caption, buttons string) error {
+	s.documentButtons = buttons
+	return s.SendProtectedDocument(ctx, chatID, data, filename, mimeType, caption)
 }
 
 func (s *reconciliationMenuSender) SendProtectedMessage(_ context.Context, chatID int64, text, buttons string) (int, error) {
@@ -72,7 +92,11 @@ func (s *reconciliationMenuSender) record(chatID int64, id int, text, buttons st
 
 func (s *reconciliationMenuSender) SendProtectedDocument(_ context.Context, chatID int64, data []byte, filename, mimeType, caption string) error {
 	s.t.Helper()
-	if chatID != 42 || string(data) != "%PDF-synthetic" || filename != "reconciliation.pdf" || mimeType != "application/pdf" {
+	expected := s.expectedPDF
+	if expected == nil {
+		expected = []byte("%PDF-synthetic")
+	}
+	if chatID != 42 || !slices.Equal(data, expected) || filename != "reconciliation.pdf" || mimeType != "application/pdf" {
 		s.t.Fatalf("unexpected PDF delivery to %d, filename %q, mime %q", chatID, filename, mimeType)
 	}
 	s.pdfs++
@@ -171,7 +195,7 @@ func TestReconciliationGroupMenuOnlyGeneratesTheConfirmedScope(t *testing.T) {
 				t.Fatal("PDF generated before confirmation")
 			}
 			preview := sender.messages[len(sender.messages)-1].text
-			if preview != "Акт сверки · PDF без подписи\n"+test.name+"\n01.09.2026 — 31.10.2026 включительно" {
+			if preview != "<b>Акт сверки · PDF без подписи</b>\n\n"+test.name+"\n01.09.2026 — 31.10.2026 включительно" {
 				t.Fatalf("unexpected reconciliation scope or period: %q", preview)
 			}
 			// Membership order may change between workspace reads.
@@ -238,7 +262,7 @@ func TestReconciliationButtonShowsWorkspacePartiesAndDeliversOnlyAfterConfirmati
 	bot := NewTelegram("workspace-owner", 42, func(context.Context) bool { return true }, sender, service, nil)
 
 	dispatchReconciliationMenu(t, bot, "/menu", false, 100)
-	sender.assertLabels("Счёт", "Акт услуг", "Акт сверки", "Расчёты", "Обсудить договор")
+	sender.assertLabels("Расчёты", "Акт сверки", "Счёт", "Акт услуг", "Обсудить договор")
 	pressReconciliationMenu(t, bot, sender, "Акт сверки")
 	sender.button("Бета")
 	pressReconciliationMenu(t, bot, sender, "Альфа")
@@ -332,13 +356,24 @@ func TestBalanceButtonUsesWholeLedgerWithoutAModel(t *testing.T) {
 	if len(service.reads) != 1 || service.reads[0] != [3]string{"workspace-owner", "all", ""} || len(sender.messages) != 2 {
 		t.Fatal("balance button must read the owner's all-period ledger once")
 	}
-	text := sender.messages[1].text
-	for _, want := range []string{"все периоды", "Остаток по счетам 113,45 ₽", "Зачтено 10,00 ₽ из 123,45 ₽", "Аванс 20,00 ₽", "Требует сверки 0,50 ₽", "Выписка устарела"} {
+	card := sender.messages[1]
+	sender.assertLabels("По арендаторам", "Подробнее", "Меню")
+	if card.text != "Остаток по счетам\n<b>113,45\u00a0₽</b>\n\n🟡 Не распределено 0,50\u00a0₽" {
+		t.Fatalf("unexpected balance card %q", card.text)
+	}
+	pressReconciliationMenu(t, bot, sender, "Подробнее")
+	sender.assertLabels("Назад", "Меню")
+	text := sender.messages[2].text
+	for _, want := range []string{"все периоды", "Остаток <b>113,45\u00a0₽</b>", "Зачтено 10\u00a0₽", "Начислено 123,45\u00a0₽", "Аванс 20\u00a0₽", "Не распределено 0,50\u00a0₽", "Выписка устарела"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("missing %q in %q", want, text)
 		}
 	}
-	if strings.Count(text, "🟡") != 1 || strings.Contains(text, "fixture-private") {
+	if sender.messages[2].id != card.id || strings.Contains(text, "fixture-private") {
 		t.Fatalf("misleading status or private data in %q", text)
+	}
+	pressReconciliationMenu(t, bot, sender, "Назад")
+	if got := sender.messages[3]; got.id != card.id || got.text != card.text {
+		t.Fatalf("unexpected card after returning %q", got.text)
 	}
 }

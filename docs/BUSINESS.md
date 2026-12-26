@@ -283,8 +283,11 @@ profile to enable it:
 - `BUSINESS_WORKSPACE_OWNER_ID` for the existing business workspace owner UUID.
 
 In the bot, `/start` and `/menu` open the menu. The balance button reads the
-all-period ledger directly. It shows the invoice remainder, allocated payments,
-advances and receipts requiring review separately. The reconciliation picker
+all-period ledger directly. It shows the invoice remainder, with separate
+buttons for grouped tenant balances and the breakdown of charges, payments,
+advances and receipts requiring review. Each tap refreshes the same card.
+Protected messages escape untrusted names, amounts and model output before
+applying limited Telegram formatting. The reconciliation picker
 also works without a model. Free-text requests use `openai/gpt-6.1-sol` with
 an allowlisted projection of the ledger. A group can be selected for balances
 and reconciliation. Billing requires one legal payer and one contract.
@@ -320,13 +323,42 @@ presses Start. Manual sync establishes a new bank coverage scope; background
 refresh extends coverage only when the accessible accounts match the stored
 scope.
 
+### Gmail drafts
+
+The server runs the official Google Workspace CLI with a dedicated profile.
+The host release script mounts `/usr/local/bin/gwscli` read-only and the private
+`/srv/my-utils-vds/runtime/business-gmail` directory as `/var/lib/business-gmail`
+when both exist. Keep that directory private to the API's UID 10001, mode 0700.
+Use the owner's intended Gmail account for the one-time CLI sign-in. The CLI
+profile is the mailbox identity. Keep it separate from operator accounts.
+Request only `gmail create_draft`, `gmail get_draft` and `gmail list_drafts`
+at login. Google bundles these under broader compose and read permissions.
+The bot invokes only those three commands. No OAuth values belong in the
+image, repository, environment of the API, or diagnostic output.
+
+The private owner can choose **Черновик Gmail** on a delivered PDF. Up to
+eight one-use buttons survive for 15 minutes or until the process restarts.
+They retain the exact PDF in memory. The owner action checks the approved
+group address or a single confirmed payer contact and revalidates the
+invoice/act or the rendered statement's data. It creates a separate draft
+with a plain-text template and one PDF. A short suffix distinguishes
+attachment revisions, including two same-month acts from different contracts.
+Oversized CLI arguments and unresolved contacts leave the protected PDF
+available for manual use. No copy recipients or bank connection are required.
+
+The CLI checks matching drafts before writing, then reads the saved draft.
+If Gmail omits the attachment list it checks both the draft ID and message
+ID using recipient and filename filters. Review edited drafts in Gmail. An
+uncertain write is never repeated automatically. This path does not send,
+replace or delete mail, change the ledger, or record an invoice notification.
+
 ## Operator reconciliation from a terminal
 
 An operator with existing access to the production API container can reconcile
 without an interactive web session. The command uses the single ready
 administrator and bank connection configured on the server.
 
-    ssh utils-vds 'docker exec myutils-api-vds /app/my-utils-api business-reconcile --sync'
+    ssh utils-yc 'sudo -n docker exec myutils-api-vds /app/my-utils-api business-reconcile --sync'
 
 Without `--sync` the command reads the stored statement and checks its freshness
 against the current Moscow date. With `--sync` it imports booked credits via

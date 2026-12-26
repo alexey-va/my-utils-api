@@ -60,6 +60,31 @@ func TestBusinessReconciliationUsesPostedDatesAndOneCharge(t *testing.T) {
 	}
 }
 
+func TestStatementRevisionTracksTheRenderedLedgerNotItsCreationTime(t *testing.T) {
+	s := reconciliationFixture()
+	revision := func(when time.Time) string {
+		r, err := buildReconciliationReport(s, s.Invoices[0].CounterpartyID, "2026-09-01", "2026-10-31", when)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.revision()
+	}
+	now := time.Now()
+	before := revision(now)
+	if revision(now.Add(time.Hour)) != before {
+		t.Fatal("render timestamp changed the statement identity")
+	}
+	s.Seller.Name += " (новое название)"
+	changed := revision(now)
+	if changed == before {
+		t.Fatal("changed supplier ignored")
+	}
+	s.Allocations[0].AmountMinor--
+	if revision(now) == changed {
+		t.Fatal("changed receipt ignored")
+	}
+}
+
 func TestReconciliationUsesServiceDatesAndBankReferences(t *testing.T) {
 	s := reconciliationFixture()
 	s.Invoices[1].PeriodEnd = "2026-12-31"

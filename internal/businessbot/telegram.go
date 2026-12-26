@@ -3,10 +3,12 @@ package businessbot
 import (
 	"context"
 	"errors"
+	"html"
 	"net/http"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/alexey-va/my-utils-api/internal/business"
 	"github.com/alexey-va/my-utils-api/internal/openrouter"
@@ -17,7 +19,9 @@ import (
 
 type telegramSender interface {
 	SendProtectedMessage(context.Context, int64, string, string) (int, error)
+	SendProtectedHTMLMessage(context.Context, int64, string, string) (int, error)
 	SendProtectedDocument(context.Context, int64, []byte, string, string, string) error
+	SendProtectedDocumentWithButtons(context.Context, int64, []byte, string, string, string, string) error
 	EditHTMLMessageWithButtons(context.Context, int64, int, string, string) error
 }
 
@@ -27,6 +31,7 @@ type telegramService interface {
 	File(context.Context, string, string) (business.File, error)
 	ServiceActPDF(context.Context, string, string, string) (business.File, error)
 	ReconciliationPDF(context.Context, string, string, string, string) (business.File, error)
+	ReconciliationRevision(context.Context, string, string, string, string) (string, error)
 }
 
 // Telegram is used by one serialized, private Telegram chat. Pending
@@ -43,21 +48,44 @@ type Telegram struct {
 	pendingID      string
 	pendingUntil   time.Time
 	reconciliation *reconciliationMenu
+	gmail          func(context.Context, gmailDraft) (string, error)
+	offers         []gmailOffer
 }
 
 func NewTelegram(owner string, userID int64, ready func(context.Context) bool, bot telegramSender, service telegramService, assistant *Assistant) *Telegram {
 	return &Telegram{owner: owner, userID: userID, ready: ready, bot: bot, service: service, assistant: assistant}
 }
 
+const menuText = "Аренда\nВыберите действие или задайте вопрос."
+const menuButton = "Меню:menu"
+
 func menuKeyboard() string {
-	return "Счёт:invoice,Акт услуг:act;Акт сверки:reconciliation,Расчёты:balances;Обсудить договор:contract"
+	return "Расчёты:balances,Акт сверки:reconciliation;Счёт:invoice,Акт услуг:act;Обсудить договор:contract"
+}
+
+func titleHTML(text string) string {
+	title, body, found := strings.Cut(text, "\n")
+	if !found {
+		return html.EscapeString(text)
+	}
+	return "<b>" + html.EscapeString(title) + "</b>\n\n" + html.EscapeString(strings.TrimSpace(body))
+}
+
+func (t *Telegram) replyHTML(ctx context.Context, formatted, plain, buttons string) error {
+	if utf8.RuneCountInString(formatted) > 4096 {
+		return t.reply(ctx, plain, buttons)
+	}
+	if _, err := t.bot.SendProtectedHTMLMessage(ctx, t.userID, formatted, buttons); err != nil {
+		return errors.New("business Telegram message failed")
+	}
+	return nil
 }
 
 func (t *Telegram) Send(ctx context.Context, text string) error {
 	if !t.ready(ctx) {
 		return errors.New("business bot owner is unavailable")
 	}
-	return t.reply(ctx, text, "")
+	return t.replyHTML(ctx, titleHTML(text), text, "")
 }
 
 func (t *Telegram) reply(ctx context.Context, text, buttons string) error {
@@ -90,13 +118,14 @@ func (t *Telegram) Dispatch(ctx context.Context, msg telegram.InboundMessage) er
 			t.history = nil
 			msg.Text = "Хочу обсудить договор аренды. Уточни, что нужно."
 		case "balances":
-			t.history, t.pending, t.reconciliation = nil, nil, nil
-			workspace, err := t.service.Workspace(ctx, t.owner, "all", "")
-			if err != nil {
-				return t.reply(ctx, "🔴 Не удалось загрузить расчёты. Повторите запрос.", menuKeyboard())
-			}
-			return t.reply(ctx, balanceSummary(workspace, time.Now().In(notificationZone)), menuKeyboard())
+			return t.balances(ctx, 0, "summary")
 		default:
+			if token, ok := strings.CutPrefix(msg.Text, "gmail:"); ok {
+				return t.draftEmail(ctx, token)
+			}
+			if screen, ok := strings.CutPrefix(msg.Text, "balances:"); ok {
+				return t.balances(ctx, msg.MessageID, screen)
+			}
 			if strings.HasPrefix(msg.Text, "recon:") {
 				return t.reconciliationCallback(ctx, msg.Text)
 			}
@@ -106,15 +135,21 @@ func (t *Telegram) Dispatch(ctx context.Context, msg telegram.InboundMessage) er
 	}
 	if msg.Text == "/start" || msg.Text == "/menu" {
 		t.history, t.pending, t.reconciliation = nil, nil, nil
-		return t.reply(ctx, "Выберите действие или напишите, что нужно.", menuKeyboard())
+		return t.replyHTML(ctx, titleHTML(menuText), menuText, menuKeyboard())
 	}
 	if msg.Text == "/cancel" {
 		menu := t.reconciliation
 		t.pending, t.reconciliation = nil, nil
-		return t.reconciliationMessage(ctx, menu, "Отменено.", menuKeyboard())
+		return t.reconciliationMessage(ctx, menu, menuText, menuKeyboard())
 	}
 	if t.reconciliation != nil && t.reconciliation.step == "range" {
 		return t.reconciliationRange(ctx, msg.Text)
+	}
+	// Only exact menu shortcuts bypass the assistant. Keep questions with
+	// a period, a payer or any other qualifier in the conversation.
+	switch strings.ToLower(strings.TrimSpace(msg.Text)) {
+	case "расчёты", "расчеты", "остаток по счетам":
+		return t.balances(ctx, 0, "summary")
 	}
 	if msg.Text == "" {
 		return t.reply(ctx, "Пришлите запрос текстом.", menuKeyboard())
@@ -128,7 +163,7 @@ func (t *Telegram) Dispatch(ctx context.Context, msg telegram.InboundMessage) er
 	if len(t.history) > 12 {
 		t.history = append([]openrouter.Message(nil), t.history[len(t.history)-12:]...)
 	}
-	buttons := menuKeyboard()
+	buttons := menuButton
 	if draft := result.Draft; draft != nil && draft.Kind != "contract" {
 		t.pending, t.pendingID, t.pendingUntil = draft, uuid.NewString(), time.Now().Add(15*time.Minute)
 		label := "Сформировать PDF"
@@ -142,32 +177,10 @@ func (t *Telegram) Dispatch(ctx context.Context, msg telegram.InboundMessage) er
 		}
 		buttons = label + ":confirm:" + t.pendingID + ",Отмена:cancel:" + t.pendingID
 	}
-	return t.reply(ctx, result.Reply, buttons)
-}
-
-func balanceSummary(workspace business.Workspace, now time.Time) string {
-	s := workspace.Summary
-	title := "Расчёты · все периоды"
-	lines := []string{title}
-	if s.InvoiceCount == 0 {
-		lines = append(lines, "Действующих счетов нет.")
-	} else {
-		lines = append(lines, "Остаток по счетам "+notificationAmount(s.OutstandingMinor),
-			"Зачтено "+notificationAmount(s.PaidMinor)+" из "+notificationAmount(s.InvoicedMinor))
+	if result.Draft != nil {
+		return t.replyHTML(ctx, titleHTML(result.Reply), result.Reply, buttons)
 	}
-	if s.AdvanceMinor > 0 {
-		lines = append(lines, "Аванс "+notificationAmount(s.AdvanceMinor))
-	}
-	if amount := s.UnallocatedMinor - s.AdvanceMinor; amount > 0 {
-		lines = append(lines, "Требует сверки "+notificationAmount(amount))
-	}
-	if coverage, warning := notificationCoverage(workspace.Bank, now, false); warning {
-		lines = append(lines, coverage)
-		lines[0] = "🟡 " + title
-	} else if s.InvoiceCount > 0 && !s.ReconciliationComplete {
-		lines = append(lines, "🟡 Сверка не завершена.")
-	}
-	return strings.Join(lines, "\n")
+	return t.replyHTML(ctx, answerHTML(result.Reply), result.Reply, buttons)
 }
 
 func (t *Telegram) confirm(ctx context.Context, action string) error {
@@ -182,7 +195,7 @@ func (t *Telegram) confirm(ctx context.Context, action string) error {
 	menu := t.reconciliation
 	t.reconciliation = nil
 	if strings.HasPrefix(action, "cancel:") {
-		return t.reconciliationMessage(ctx, menu, "Отменено.", menuKeyboard())
+		return t.reconciliationMessage(ctx, menu, menuText, menuKeyboard())
 	}
 	var file business.File
 	var err error
@@ -233,11 +246,11 @@ func (t *Telegram) confirm(ctx context.Context, action string) error {
 	if caption != "" {
 		caption = "🟡 " + caption
 	}
-	if err := t.bot.SendProtectedDocument(ctx, t.userID, file.Data, file.Filename, file.MIMEType, caption); err != nil {
+	if err := t.deliverPDF(ctx, *draft, file, caption); err != nil {
 		return t.reconciliationMessage(ctx, menu, "🟡 PDF готов. Если файл не пришёл, запросите его снова.", menuKeyboard())
 	}
 	if menu != nil {
-		return t.reconciliationMessage(ctx, menu, reconciliationSummary(draft, "PDF отправлен"), menuKeyboard())
+		return t.reconciliationMessage(ctx, menu, reconciliationSummary(draft, "PDF готов"), menuButton)
 	}
 	return nil
 }

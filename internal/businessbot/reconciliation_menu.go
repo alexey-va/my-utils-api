@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"html"
 	"slices"
 	"strconv"
 	"strings"
@@ -159,7 +158,7 @@ func (t *Telegram) reconciliationCallback(ctx context.Context, callback string) 
 	switch {
 	case len(parts) == 3 && parts[2] == "cancel":
 		t.pending, t.reconciliation = nil, nil
-		return t.reconciliationMessage(ctx, menu, "Отменено.", menuKeyboard())
+		return t.reconciliationMessage(ctx, menu, menuText, menuKeyboard())
 	case len(parts) == 3 && parts[2] == "back":
 		switch menu.step {
 		case "parties":
@@ -290,17 +289,17 @@ func (t *Telegram) staleReconciliation(ctx context.Context) error {
 }
 
 func (t *Telegram) reconciliationMessage(ctx context.Context, menu *reconciliationMenu, text, buttons string) error {
+	formatted := titleHTML(text)
 	if menu == nil {
-		return t.reply(ctx, text, buttons)
+		return t.replyHTML(ctx, formatted, text, buttons)
 	}
 	if menu.messageID != 0 {
-		// Edits retain the original message's content protection. Escape all ledger
-		// text because this existing edit API uses HTML, unlike protected sends.
-		if err := t.bot.EditHTMLMessageWithButtons(ctx, t.userID, menu.messageID, html.EscapeString(text), buttons); err == nil {
+		// Edits retain the original message's content protection.
+		if err := t.bot.EditHTMLMessageWithButtons(ctx, t.userID, menu.messageID, formatted, buttons); err == nil {
 			return nil
 		}
 	}
-	id, err := t.bot.SendProtectedMessage(ctx, t.userID, text, buttons)
+	id, err := t.bot.SendProtectedHTMLMessage(ctx, t.userID, formatted, buttons)
 	if err != nil {
 		return errors.New("business Telegram message failed")
 	}

@@ -9,6 +9,13 @@ container=myutils-api-vds
 previous="$container-before-deploy"
 image="$container:$revision"
 runtime_env=/srv/my-utils-vds/runtime/api.env
+gmail_options=()
+gmail_home=/srv/my-utils-vds/runtime/business-gmail
+if [[ -x /usr/local/bin/gwscli && -d "$gmail_home" ]]; then
+  gmail_options=(--env BUSINESS_GMAIL_DRAFTS=1
+    --mount type=bind,src=/usr/local/bin/gwscli,dst=/usr/local/bin/gwscli,readonly
+    --mount "type=bind,src=$gmail_home,dst=/var/lib/business-gmail")
+fi
 revision_label='{{with index .Config.Labels "org.opencontainers.image.revision"}}{{.}}{{end}}'
 container_identity="{{.Image}} $revision_label"
 
@@ -90,6 +97,7 @@ docker run --detach --pull=never --restart=unless-stopped --stop-timeout 30 --ne
   --name "$container" --publish 127.0.0.1:18080:8080 --add-host host.docker.internal:172.29.50.1 \
   --env-file "$runtime_env" --mount type=bind,src=/srv/rcnet-vds/auth,dst=/run/rcnet,readonly \
   --volume /var/lib/rcnet-topology:/run/rcnet-topology:ro \
+  "${gmail_options[@]}" \
   --label logging=promtail --label app=my-utils-api \
   --cap-drop=ALL --security-opt=no-new-privileges "$image_id"
 wait_healthy "$container" "$image_id $revision"

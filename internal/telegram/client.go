@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -91,20 +92,28 @@ func ParseButtons(raw string) ([][]InlineButton, error) {
 }
 
 func (c *Client) SendHTMLMessage(ctx context.Context, chatID int64, text, buttons string) (int, error) {
-	return c.sendMessage(ctx, chatID, text, buttons, false)
+	return c.sendMessage(ctx, chatID, truncateRunes(text, messageMaxLength), buttons, "HTML", false)
 }
 
 func (c *Client) SendProtectedMessage(ctx context.Context, chatID int64, text, buttons string) (int, error) {
-	return c.sendMessage(ctx, chatID, text, buttons, true)
+	return c.sendMessage(ctx, chatID, truncateRunes(text, messageMaxLength), buttons, "", true)
 }
 
-func (c *Client) sendMessage(ctx context.Context, chatID int64, text, buttons string, protected bool) (int, error) {
-	payload := map[string]any{"chat_id": chatID, "text": truncateRunes(text, messageMaxLength)}
+func (c *Client) SendProtectedHTMLMessage(ctx context.Context, chatID int64, text, buttons string) (int, error) {
+	if utf8.RuneCountInString(text) > messageMaxLength {
+		return 0, fmt.Errorf("Telegram HTML message exceeds %d characters", messageMaxLength)
+	}
+	return c.sendMessage(ctx, chatID, text, buttons, "HTML", true)
+}
+
+func (c *Client) sendMessage(ctx context.Context, chatID int64, text, buttons, parseMode string, protected bool) (int, error) {
+	payload := map[string]any{"chat_id": chatID, "text": text}
+	if parseMode != "" {
+		payload["parse_mode"] = parseMode
+	}
 	if protected {
 		payload["protect_content"] = true
 		payload["link_preview_options"] = map[string]bool{"is_disabled": true}
-	} else {
-		payload["parse_mode"] = "HTML"
 	}
 	if rows, err := ParseButtons(buttons); err != nil {
 		return 0, err
@@ -195,14 +204,18 @@ func (c *Client) sendPhoto(ctx context.Context, chatID int64, png []byte, captio
 }
 
 func (c *Client) SendDocument(ctx context.Context, chatID int64, data []byte, fileName, contentType, caption string) error {
-	return c.sendDocument(ctx, chatID, data, fileName, contentType, caption, false)
+	return c.sendDocument(ctx, chatID, data, fileName, contentType, caption, "", false)
 }
 
 func (c *Client) SendProtectedDocument(ctx context.Context, chatID int64, data []byte, fileName, contentType, caption string) error {
-	return c.sendDocument(ctx, chatID, data, fileName, contentType, caption, true)
+	return c.sendDocument(ctx, chatID, data, fileName, contentType, caption, "", true)
 }
 
-func (c *Client) sendDocument(ctx context.Context, chatID int64, data []byte, fileName, contentType, caption string, protected bool) error {
+func (c *Client) SendProtectedDocumentWithButtons(ctx context.Context, chatID int64, data []byte, fileName, contentType, caption, buttons string) error {
+	return c.sendDocument(ctx, chatID, data, fileName, contentType, caption, buttons, true)
+}
+
+func (c *Client) sendDocument(ctx context.Context, chatID int64, data []byte, fileName, contentType, caption, buttons string, protected bool) error {
 	fileName = SafeFileName(fileName)
 	if strings.TrimSpace(contentType) == "" {
 		contentType = "application/octet-stream"
@@ -213,6 +226,15 @@ func (c *Client) sendDocument(ctx context.Context, chatID int64, data []byte, fi
 	}
 	if caption = strings.TrimSpace(caption); caption != "" {
 		fields["caption"] = truncateRunes(caption, captionMaxLength)
+	}
+	if rows, err := ParseButtons(buttons); err != nil {
+		return err
+	} else if len(rows) > 0 {
+		markup, err := json.Marshal(inlineMarkup{InlineKeyboard: rows})
+		if err != nil {
+			return err
+		}
+		fields["reply_markup"] = string(markup)
 	}
 	return c.callMultipart(ctx, "sendDocument", fields, "document", fileName, contentType, data)
 }

@@ -89,7 +89,7 @@ func TestAssistantProjectsOnlyAllowedFieldsAndUsesCanonicalInvoiceTemplate(t *te
 	if workspace.Counterparties[0].Templates[0].Items[0].Description == "changed draft" {
 		t.Fatal("draft shares template items with workspace")
 	}
-	if result.Reply != "Счёт за 10.2026 · 123,45 ₽\nАльфа · Аренда\nДата счёта 01.10.2026" {
+	if result.Reply != "Счёт за 10.2026 · 123,45\u00a0₽\nАльфа · Аренда\nДата счёта 01.10.2026" {
 		t.Fatalf("reply = %q", result.Reply)
 	}
 	wantReads := [][3]string{{"owner-a", "", ""}, {"owner-a", "", ""}, {"owner-a", "2026-10", "alpha"}, {"owner-a", "", ""}}
