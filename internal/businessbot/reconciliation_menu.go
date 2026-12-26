@@ -2,7 +2,6 @@ package businessbot
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -53,16 +52,18 @@ func (m *reconciliationMenu) selectionName(name string) string {
 	return name
 }
 
-func (t *Telegram) startReconciliation(ctx context.Context) error {
+func (t *Telegram) startReconciliation(ctx context.Context, messageID int) error {
 	t.history, t.pending, t.reconciliation = nil, nil, nil
+	stop := t.delayedStatus(ctx, messageID, "Загружаю плательщиков…")
 	workspace, err := t.service.Workspace(ctx, t.owner, "", "")
+	messageID = stop()
 	if err != nil {
-		return t.reply(ctx, "🔴 Не удалось загрузить список плательщиков.", "Повторить:reconciliation;Меню:menu")
+		return t.screen(ctx, messageID, "🔴 Не удалось загрузить список плательщиков.", "Повторить:reconciliation;"+homeButton)
 	}
 	if len(workspace.Counterparties) == 0 {
-		return t.reply(ctx, "В реестре пока нет плательщиков.", menuKeyboard())
+		return t.screen(ctx, messageID, "В реестре пока нет плательщиков.", menuKeyboard())
 	}
-	menu := &reconciliationMenu{groups: make(map[string][]catalogChoice)}
+	menu := &reconciliationMenu{messageID: messageID, groups: make(map[string][]catalogChoice)}
 	groupsByParty := make(map[string]catalogChoice)
 	for _, group := range workspace.TenantGroups {
 		for _, id := range group.CounterpartyIDs {
@@ -229,9 +230,12 @@ func (t *Telegram) reconciliationRange(ctx context.Context, input string) error 
 
 func (t *Telegram) prepareReconciliation(ctx context.Context, from, to string) error {
 	menu := t.reconciliation
+	stop := t.delayedStatus(ctx, menu.messageID, "Проверяю данные…")
 	choice, err := t.currentReconciliationChoice(ctx, menu)
+	menu.messageID = stop()
 	if err != nil {
-		return t.reply(ctx, "🔴 Не удалось проверить плательщика. Откройте сверку заново.", "Акт сверки:reconciliation;Меню:menu")
+		t.reconciliation = nil
+		return t.screen(ctx, menu.messageID, "🔴 Не удалось проверить плательщика. Откройте сверку заново.", "Акт сверки:reconciliation;"+homeButton)
 	}
 	if choice.ID == "" {
 		return t.reconciliationSelectionChanged(ctx, menu)
@@ -289,22 +293,14 @@ func (t *Telegram) staleReconciliation(ctx context.Context) error {
 }
 
 func (t *Telegram) reconciliationMessage(ctx context.Context, menu *reconciliationMenu, text, buttons string) error {
-	formatted := titleHTML(text)
 	if menu == nil {
-		return t.replyHTML(ctx, formatted, text, buttons)
+		return t.screen(ctx, 0, text, buttons)
 	}
-	if menu.messageID != 0 {
-		// Edits retain the original message's content protection.
-		if err := t.bot.EditHTMLMessageWithButtons(ctx, t.userID, menu.messageID, formatted, buttons); err == nil {
-			return nil
-		}
+	id, err := t.putHTML(ctx, menu.messageID, titleHTML(text), text, buttons)
+	if err == nil {
+		menu.messageID = id
 	}
-	id, err := t.bot.SendProtectedHTMLMessage(ctx, t.userID, formatted, buttons)
-	if err != nil {
-		return errors.New("business Telegram message failed")
-	}
-	menu.messageID = id
-	return nil
+	return err
 }
 
 func reconciliationPeriod(period string, now time.Time) (string, string, bool) {

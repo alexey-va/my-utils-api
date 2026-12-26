@@ -137,11 +137,10 @@ func (c *Client) EditHTMLMessage(ctx context.Context, chatID int64, messageID in
 }
 
 func (c *Client) EditHTMLMessageWithButtons(ctx context.Context, chatID int64, messageID int, text, buttons string) error {
-	rows, err := ParseButtons(buttons)
+	markup, err := parseEditMarkup(buttons)
 	if err != nil {
 		return err
 	}
-	markup := inlineMarkup{InlineKeyboard: rows}
 	return c.editHTMLMessage(ctx, chatID, messageID, text, &markup)
 }
 
@@ -149,8 +148,41 @@ func (c *Client) editHTMLMessage(ctx context.Context, chatID int64, messageID in
 	payload := map[string]any{"chat_id": chatID, "message_id": messageID, "text": truncateRunes(text, messageMaxLength), "parse_mode": "HTML"}
 	if markup != nil {
 		payload["reply_markup"] = markup
+		payload["link_preview_options"] = map[string]bool{"is_disabled": true}
 	}
-	err := c.callJSON(ctx, "editMessageText", payload, nil)
+	return c.callEditJSON(ctx, "editMessageText", payload)
+}
+
+func (c *Client) EditHTMLCaptionWithButtons(ctx context.Context, chatID int64, messageID int, caption, buttons string) error {
+	if utf8.RuneCountInString(caption) > captionMaxLength {
+		return fmt.Errorf("Telegram HTML caption exceeds %d characters", captionMaxLength)
+	}
+	markup, err := parseEditMarkup(buttons)
+	if err != nil {
+		return err
+	}
+	return c.callEditJSON(ctx, "editMessageCaption", map[string]any{
+		"chat_id":      chatID,
+		"message_id":   messageID,
+		"caption":      caption,
+		"parse_mode":   "HTML",
+		"reply_markup": markup,
+	})
+}
+
+func parseEditMarkup(buttons string) (inlineMarkup, error) {
+	rows, err := ParseButtons(buttons)
+	if err != nil {
+		return inlineMarkup{}, err
+	}
+	if rows == nil {
+		rows = [][]InlineButton{}
+	}
+	return inlineMarkup{InlineKeyboard: rows}, nil
+}
+
+func (c *Client) callEditJSON(ctx context.Context, method string, payload map[string]any) error {
+	err := c.callJSON(ctx, method, payload, nil)
 	var apiError *APIError
 	if errors.As(err, &apiError) && apiError.Code == http.StatusBadRequest && strings.Contains(strings.ToLower(apiError.Description), "message is not modified") {
 		return nil

@@ -77,6 +77,12 @@ func (s *reconciliationMenuSender) EditHTMLMessageWithButtons(_ context.Context,
 	return s.record(chatID, messageID, text, buttons)
 }
 
+func (s *reconciliationMenuSender) EditHTMLCaptionWithButtons(_ context.Context, chatID int64, messageID int, text, buttons string) error {
+	s.t.Helper()
+	s.caption, s.documentButtons = text, buttons
+	return s.record(chatID, messageID, text, buttons)
+}
+
 func (s *reconciliationMenuSender) record(chatID int64, id int, text, buttons string) error {
 	s.t.Helper()
 	if chatID != 42 {

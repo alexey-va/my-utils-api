@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"html"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/alexey-va/my-utils-api/internal/business"
 	"github.com/alexey-va/my-utils-api/internal/openrouter"
@@ -23,6 +23,7 @@ type telegramSender interface {
 	SendProtectedDocument(context.Context, int64, []byte, string, string, string) error
 	SendProtectedDocumentWithButtons(context.Context, int64, []byte, string, string, string, string) error
 	EditHTMLMessageWithButtons(context.Context, int64, int, string, string) error
+	EditHTMLCaptionWithButtons(context.Context, int64, int, string, string) error
 }
 
 type telegramService interface {
@@ -59,6 +60,10 @@ func NewTelegram(owner string, userID int64, ready func(context.Context) bool, b
 const menuText = "Аренда\nВыберите действие или задайте вопрос."
 const menuButton = "Меню:menu"
 
+// Navigation replaces the current screen. On a completed answer or PDF the
+// menu opens separately, so the owner can still read the result.
+const homeButton = "Меню:home"
+
 func menuKeyboard() string {
 	return "Расчёты:balances,Акт сверки:reconciliation;Счёт:invoice,Акт услуг:act;Обсудить договор:contract"
 }
@@ -72,13 +77,7 @@ func titleHTML(text string) string {
 }
 
 func (t *Telegram) replyHTML(ctx context.Context, formatted, plain, buttons string) error {
-	if utf8.RuneCountInString(formatted) > 4096 {
-		return t.reply(ctx, plain, buttons)
-	}
-	if _, err := t.bot.SendProtectedHTMLMessage(ctx, t.userID, formatted, buttons); err != nil {
-		return errors.New("business Telegram message failed")
-	}
-	return nil
+	return t.finish(ctx, 0, formatted, plain, buttons)
 }
 
 func (t *Telegram) Send(ctx context.Context, text string) error {
@@ -104,24 +103,24 @@ func (t *Telegram) Dispatch(ctx context.Context, msg telegram.InboundMessage) er
 	defer cancel()
 	if msg.Callback {
 		switch msg.Text {
+		case "home":
+			t.history, t.pending, t.reconciliation = nil, nil, nil
+			return t.finish(ctx, msg.MessageID, titleHTML(menuText), menuText, menuKeyboard())
 		case "menu":
 			msg.Text = "/menu"
 		case "invoice":
-			t.history = nil
-			msg.Text = "Хочу выставить счёт. Уточни нужные данные."
+			return t.prompt(ctx, msg.MessageID, "Хочу выставить счёт.", "Счёт\nКому и за какой месяц?")
 		case "act":
-			t.history = nil
-			msg.Text = "Хочу сформировать акт оказанных услуг. Уточни нужные данные."
+			return t.prompt(ctx, msg.MessageID, "Хочу сформировать акт оказанных услуг.", "Акт услуг\nДля кого и за какой месяц?")
 		case "reconciliation":
-			return t.startReconciliation(ctx)
+			return t.startReconciliation(ctx, msg.MessageID)
 		case "contract":
-			t.history = nil
-			msg.Text = "Хочу обсудить договор аренды. Уточни, что нужно."
+			return t.prompt(ctx, msg.MessageID, "Хочу обсудить договор аренды.", "Договор аренды\nКакой пункт хотите обсудить?")
 		case "balances":
-			return t.balances(ctx, 0, "summary")
+			return t.balances(ctx, msg.MessageID, "summary")
 		default:
 			if token, ok := strings.CutPrefix(msg.Text, "gmail:"); ok {
-				return t.draftEmail(ctx, token)
+				return t.draftEmail(ctx, msg.MessageID, token)
 			}
 			if screen, ok := strings.CutPrefix(msg.Text, "balances:"); ok {
 				return t.balances(ctx, msg.MessageID, screen)
@@ -129,9 +128,8 @@ func (t *Telegram) Dispatch(ctx context.Context, msg telegram.InboundMessage) er
 			if strings.HasPrefix(msg.Text, "recon:") {
 				return t.reconciliationCallback(ctx, msg.Text)
 			}
-			return t.confirm(ctx, msg.Text)
+			return t.confirm(ctx, msg.MessageID, msg.Text)
 		}
-		t.reconciliation = nil
 	}
 	if msg.Text == "/start" || msg.Text == "/menu" {
 		t.history, t.pending, t.reconciliation = nil, nil, nil
@@ -155,9 +153,11 @@ func (t *Telegram) Dispatch(ctx context.Context, msg telegram.InboundMessage) er
 		return t.reply(ctx, "Пришлите запрос текстом.", menuKeyboard())
 	}
 	t.pending, t.reconciliation = nil, nil
+	stop := t.delayedStatus(ctx, 0, "Думаю…")
 	result, err := t.assistant.Answer(ctx, t.owner, t.history, msg.Text)
+	id := stop()
 	if err != nil {
-		return t.reply(ctx, "🔴 Не удалось получить ответ. Повторите запрос.", menuKeyboard())
+		return t.screen(ctx, id, "🔴 Не удалось получить ответ. Повторите запрос.", menuKeyboard())
 	}
 	t.history = append(t.history, openrouter.Message{Role: "user", Content: msg.Text}, openrouter.Message{Role: "assistant", Content: result.Reply})
 	if len(t.history) > 12 {
@@ -178,12 +178,20 @@ func (t *Telegram) Dispatch(ctx context.Context, msg telegram.InboundMessage) er
 		buttons = label + ":confirm:" + t.pendingID + ",Отмена:cancel:" + t.pendingID
 	}
 	if result.Draft != nil {
-		return t.replyHTML(ctx, titleHTML(result.Reply), result.Reply, buttons)
+		return t.screen(ctx, id, result.Reply, buttons)
 	}
-	return t.replyHTML(ctx, answerHTML(result.Reply), result.Reply, buttons)
+	return t.finish(ctx, id, answerHTML(result.Reply), result.Reply, buttons)
 }
 
-func (t *Telegram) confirm(ctx context.Context, action string) error {
+// A menu tap supplies the intent. Ask for the missing details immediately
+// and keep this exchange in history for the owner's next free-text message.
+func (t *Telegram) prompt(ctx context.Context, messageID int, intent, question string) error {
+	t.pending, t.reconciliation = nil, nil
+	t.history = []openrouter.Message{{Role: "user", Content: intent}, {Role: "assistant", Content: question}}
+	return t.screen(ctx, messageID, question, homeButton)
+}
+
+func (t *Telegram) confirm(ctx context.Context, messageID int, action string) error {
 	draft := t.pending
 	if draft == nil || time.Now().After(t.pendingUntil) {
 		return t.reply(ctx, "🟡 Кнопка устарела. Выберите действие заново.", menuKeyboard())
@@ -195,15 +203,22 @@ func (t *Telegram) confirm(ctx context.Context, action string) error {
 	menu := t.reconciliation
 	t.reconciliation = nil
 	if strings.HasPrefix(action, "cancel:") {
-		return t.reconciliationMessage(ctx, menu, menuText, menuKeyboard())
+		return t.screen(ctx, messageID, menuText, menuKeyboard())
 	}
+	if draft.Kind == "invoice" && draft.InvoiceRequest == nil {
+		return t.screen(ctx, messageID, "🟡 Не хватает данных. Запросите счёт заново.", menuKeyboard())
+	}
+	status := "Готовлю PDF…"
+	if draft.Kind == "invoice" && draft.ExistingInvoiceID == "" {
+		status = "Создаю счёт…"
+	} else if draft.Kind == "act" && !draft.ExistingAct {
+		status = "Создаю акт…"
+	}
+	messageID = t.showStatus(ctx, messageID, titleHTML(draft.reply())+"\n\n<i>"+status+"</i>")
 	var file business.File
 	var err error
 	switch draft.Kind {
 	case "invoice":
-		if draft.InvoiceRequest == nil {
-			return t.reply(ctx, "🟡 Не хватает данных. Запросите счёт заново.", menuKeyboard())
-		}
 		file, err = t.invoice(ctx, *draft.InvoiceRequest, draft.ExistingInvoiceID)
 	case "act":
 		file, err = t.service.ServiceActPDF(ctx, t.owner, draft.ExistingInvoiceID, draft.Period)
@@ -225,19 +240,19 @@ func (t *Telegram) confirm(ctx context.Context, action string) error {
 			}
 			current, _ := resolveDraft(workspace, draftArgs{Kind: draft.Kind, CounterpartyID: draft.CounterpartyID, From: draft.From, To: draft.To}, "")
 			if current == nil || current.CounterpartyName != draft.CounterpartyName || !slices.Equal(current.groupMembers, draft.groupMembers) {
-				return t.reply(ctx, "🟡 Состав группы изменился. Выберите группу заново.", menuKeyboard())
+				return t.screen(ctx, messageID, "🟡 Состав группы изменился. Выберите группу заново.", menuKeyboard())
 			}
 		}
 		file, err = t.service.ReconciliationPDF(ctx, t.owner, draft.CounterpartyID, draft.From, draft.To)
 	default:
-		return t.reply(ctx, "Выберите вид документа.", menuKeyboard())
+		return t.screen(ctx, messageID, "Выберите вид документа.", menuKeyboard())
 	}
 	if err != nil {
 		var domain *workout.Error
 		if errors.As(err, &domain) && (domain.Status == http.StatusConflict || domain.Status == http.StatusNotFound) {
-			return t.reconciliationMessage(ctx, menu, "🟡 Условия изменились. Запросите документ заново.", menuKeyboard())
+			return t.screen(ctx, messageID, "🟡 Условия изменились. Запросите документ заново.", menuKeyboard())
 		}
-		return t.reconciliationMessage(ctx, menu, "🔴 Не удалось подготовить PDF. Проверьте данные в разделе «Бизнес».", menuKeyboard())
+		return t.screen(ctx, messageID, "🔴 Не удалось подготовить PDF. Проверьте данные в разделе «Бизнес».", menuKeyboard())
 	}
 	caption := strings.Join(file.ReviewNotes, "\n")
 	if file.GeneratedServiceAct {
@@ -247,10 +262,16 @@ func (t *Telegram) confirm(ctx context.Context, action string) error {
 		caption = "🟡 " + caption
 	}
 	if err := t.deliverPDF(ctx, *draft, file, caption); err != nil {
-		return t.reconciliationMessage(ctx, menu, "🟡 PDF готов. Если файл не пришёл, запросите его снова.", menuKeyboard())
+		return t.screen(ctx, messageID, "🟡 PDF готов. Если файл не пришёл, запросите его снова.", menuKeyboard())
 	}
-	if menu != nil {
-		return t.reconciliationMessage(ctx, menu, reconciliationSummary(draft, "PDF готов"), menuButton)
+	summary := draft.reply() + "\n\nPDF готов"
+	if draft.Kind == "reconciliation" {
+		summary = reconciliationSummary(draft, "PDF готов")
+	}
+	// Delivery succeeded. A final UI failure must not prompt the owner to
+	// repeat an invoice or act operation that has already completed.
+	if err := t.screen(ctx, messageID, summary, menuButton); err != nil {
+		slog.WarnContext(ctx, "business Telegram PDF delivered without summary")
 	}
 	return nil
 }

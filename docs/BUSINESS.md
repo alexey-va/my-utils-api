@@ -286,6 +286,14 @@ In the bot, `/start` and `/menu` open the menu. The balance button reads the
 all-period ledger directly. It shows the invoice remainder, with separate
 buttons for grouped tenant balances and the breakdown of charges, payments,
 advances and receipts requiring review. Each tap refreshes the same card.
+The invoice, service act and contract buttons ask their first question
+without a model call. The next typed reply retains the selected intent.
+Reads and free-text answers show a temporary status only after 400 ms.
+Document confirmation immediately replaces its keyboard with progress.
+The result edits that same card, while a delivered PDF keeps its own
+protected message. A Gmail request updates the caption on that PDF,
+preserving review notes and restoring the draft button only on a known
+failure before creation. Display failures never trigger a second write.
 Protected messages escape untrusted names, amounts and model output before
 applying limited Telegram formatting. The reconciliation picker
 also works without a model. Free-text requests use `openai/gpt-6.1-sol` with

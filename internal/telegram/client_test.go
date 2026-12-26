@@ -221,30 +221,103 @@ func TestEditHTMLMessageTreatsIdenticalContentAsSuccess(t *testing.T) {
 	}
 }
 
-func TestEditHTMLMessageWithButtonsUsesTelegramContract(t *testing.T) {
+func TestHTMLEditsWithButtonsUseTelegramContract(t *testing.T) {
 	t.Parallel()
-	var request map[string]any
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/botsecret/editMessageText" {
-			t.Fatalf("path = %q", r.URL.Path)
+	const suffix = `</b> <a href="https://example.com/">Details</a>`
+	html := "<b>" + strings.Repeat("я", captionMaxLength-len("<b>"+suffix)) + suffix
+	for _, edit := range []struct {
+		method string
+		field  string
+		call   func(*Client, context.Context, int64, int, string, string) error
+	}{
+		{method: "editMessageText", field: "text", call: (*Client).EditHTMLMessageWithButtons},
+		{method: "editMessageCaption", field: "caption", call: (*Client).EditHTMLCaptionWithButtons},
+	} {
+		for _, keyboard := range []struct {
+			name  string
+			input string
+			rows  []any
+		}{
+			{
+				name:  "with buttons",
+				input: "One:one,Two:two",
+				rows: []any{[]any{
+					map[string]any{"text": "One", "callback_data": "one"},
+					map[string]any{"text": "Two", "callback_data": "two"},
+				}},
+			},
+			{name: "remove buttons", rows: []any{}},
+		} {
+			t.Run(edit.method+"/"+keyboard.name, func(t *testing.T) {
+				want := map[string]any{
+					"chat_id":      float64(42),
+					"message_id":   float64(123),
+					edit.field:     html,
+					"parse_mode":   "HTML",
+					"reply_markup": map[string]any{"inline_keyboard": keyboard.rows},
+				}
+				if edit.field == "text" {
+					want["link_preview_options"] = map[string]any{"is_disabled": true}
+				}
+				client := newTelegramPayloadTestClient(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method != http.MethodPost || r.URL.Path != "/botsecret/"+edit.method {
+						t.Fatalf("request = %s %s", r.Method, r.URL.Path)
+					}
+					var got map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+						t.Fatal(err)
+					}
+					if !reflect.DeepEqual(got, want) {
+						t.Fatalf("request = %#v, want %#v", got, want)
+					}
+					_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":123}}`))
+				})
+				if err := edit.call(client, context.Background(), 42, 123, html, keyboard.input); err != nil {
+					t.Fatal(err)
+				}
+			})
 		}
-		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-			t.Fatal(err)
-		}
-		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":123}}`))
-	}))
-	defer server.Close()
+	}
+}
 
-	client := NewClient("secret", server.URL, nil)
-	if err := client.EditHTMLMessageWithButtons(context.Background(), 42, 123, "<b>updated</b>", "One:one,Two:two"); err != nil {
-		t.Fatal(err)
+func TestEditHTMLCaptionRejectsInvalidPayloadsBeforeRequest(t *testing.T) {
+	t.Parallel()
+	client := newTelegramPayloadTestClient(func(_ http.ResponseWriter, r *http.Request) {
+		t.Fatalf("unexpected Telegram request: %s %s", r.Method, r.URL.Path)
+	})
+	ctx := context.Background()
+	oversized := "<b>" + strings.Repeat("я", captionMaxLength-len("<b></b>")+1) + "</b>"
+	if err := client.EditHTMLCaptionWithButtons(ctx, 42, 123, oversized, ""); err == nil {
+		t.Fatal("expected oversized HTML caption to be rejected")
 	}
-	if request["message_id"].(float64) != 123 || request["parse_mode"] != "HTML" {
-		t.Fatalf("request=%#v", request)
+	if err := client.EditHTMLCaptionWithButtons(ctx, 42, 123, "<b>title</b>", "invalid button"); err == nil {
+		t.Fatal("expected invalid keyboard to be rejected")
 	}
-	markup, ok := request["reply_markup"].(map[string]any)
-	if !ok || len(markup["inline_keyboard"].([]any)) != 1 {
-		t.Fatalf("markup=%#v", request["reply_markup"])
+}
+
+func TestEditHTMLCaptionWithButtonsHandlesTelegramErrors(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		description string
+		unchanged   bool
+	}{
+		{description: "Bad Request: message is not modified: specified new message content is exactly the same", unchanged: true},
+		{description: "Bad Request: message to edit not found"},
+	} {
+		t.Run(test.description, func(t *testing.T) {
+			client := newTelegramPayloadTestClient(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error_code": http.StatusBadRequest, "description": test.description})
+			})
+			err := client.EditHTMLCaptionWithButtons(context.Background(), 42, 123, "<b>Done</b>", "")
+			if test.unchanged {
+				if err != nil {
+					t.Fatalf("identical edit must be an idempotent success: %v", err)
+				}
+			} else if apiErr, ok := err.(*APIError); !ok || apiErr.Method != "editMessageCaption" || apiErr.Description != test.description {
+				t.Fatalf("expected caption edit API error, got %v", err)
+			}
+		})
 	}
 }
 

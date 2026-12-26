@@ -3,7 +3,6 @@ package businessbot
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"html"
 	"maps"
@@ -16,7 +15,7 @@ import (
 )
 
 const (
-	balanceBack    = "Назад:balances:summary," + menuButton
+	balanceBack    = "Назад:balances:summary," + homeButton
 	invoiceWarning = "Есть неподтверждённые счета."
 )
 
@@ -24,8 +23,10 @@ const (
 // ledger on each tap, including when opening an old card after a new payment.
 func (t *Telegram) balances(ctx context.Context, messageID int, screen string) error {
 	t.history, t.pending, t.reconciliation = nil, nil, nil
+	stop := t.delayedStatus(ctx, messageID, "Загружаю расчёты…")
 	w, err := t.service.Workspace(ctx, t.owner, "all", "")
-	text, buttons := "Не удалось загрузить расчёты.", "Повторить:balances:summary,"+menuButton
+	messageID = stop()
+	text, buttons := "Не удалось загрузить расчёты.", "Повторить:balances:summary,"+homeButton
 	if err == nil {
 		now := time.Now().In(notificationZone)
 		page, tenants := strings.CutPrefix(screen, "tenants:")
@@ -36,19 +37,14 @@ func (t *Telegram) balances(ctx context.Context, messageID int, screen string) e
 		case screen == "details":
 			text, buttons = balanceDetails(w, now), balanceBack
 		default:
-			text, buttons = balanceSummary(w, now), "Подробнее:balances:details,"+menuButton
+			text, buttons = balanceSummary(w, now), "Подробнее:balances:details,"+homeButton
 			if w.Summary.OutstandingMinor > 0 {
 				buttons = "По арендаторам:balances:tenants:0;" + buttons
 			}
 		}
 	}
-	if messageID > 0 && t.bot.EditHTMLMessageWithButtons(ctx, t.userID, messageID, text, buttons) == nil {
-		return nil
-	}
-	if _, err := t.bot.SendProtectedHTMLMessage(ctx, t.userID, text, buttons); err != nil {
-		return errors.New("business Telegram message failed")
-	}
-	return nil
+	// All substitutions in these cards are escaped for Telegram HTML.
+	return t.finish(ctx, messageID, text, html.UnescapeString(strings.NewReplacer("<b>", "", "</b>", "").Replace(text)), buttons)
 }
 
 func balanceSummary(w business.Workspace, now time.Time) string {

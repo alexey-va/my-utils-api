@@ -82,6 +82,50 @@ func TestRunnerRoutesVoiceThroughSerialQueue(t *testing.T) {
 	}
 }
 
+type slowAckBot struct {
+	fakeBot
+	waiting chan struct{}
+}
+
+func (b *slowAckBot) AnswerCallback(ctx context.Context, _ string) error {
+	close(b.waiting)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestCallbackDispatchDoesNotWaitForTelegramAcknowledgement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		bot := &slowAckBot{waiting: make(chan struct{})}
+		dispatch := &fakeDispatcher{values: make(chan dispatched, 1)}
+		runner := NewRunner(bot, dispatch, false)
+		defer runner.Close()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runner.routeUpdate(Update{CallbackQuery: &CallbackQuery{
+				ID: "cb", From: &User{ID: 7}, Message: &Message{Chat: Chat{ID: 7, Type: "private"}}, Data: "invoice",
+			}})
+		}()
+		<-bot.waiting
+		synctest.Wait()
+		select {
+		case got := <-dispatch.values:
+			if got.input.Text != "invoice" || !got.input.Callback {
+				t.Fatal("unexpected callback")
+			}
+		default:
+			t.Fatal("callback blocked on answerCallbackQuery")
+		}
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("slow acknowledgement blocked polling")
+		}
+	})
+}
+
 func TestRunnerRejectsNonTextMessage(t *testing.T) {
 	t.Parallel()
 	bot := &fakeBot{}

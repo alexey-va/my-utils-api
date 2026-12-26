@@ -169,14 +169,18 @@ func (r *Runner) routeUpdate(update Update) {
 	if !ok {
 		return
 	}
-	if message.Callback {
-		_ = r.bot.AnswerCallback(r.ctx, callbackID)
-	}
 	if message.Text == "" && message.Voice == nil {
 		_ = r.rejectUnsupported(r.ctx, message.ChatID)
 		return
 	}
 	r.enqueue(message)
+	// Dispatch in the existing per-chat queue while Telegram clears its
+	// spinner. A slow acknowledgement must not hold up the actual response.
+	if message.Callback {
+		ctx, cancel := context.WithTimeout(r.ctx, 2*time.Second)
+		defer cancel()
+		_ = r.bot.AnswerCallback(ctx, callbackID)
+	}
 }
 
 func (r *Runner) rejectUnsupported(ctx context.Context, chatID int64) error {

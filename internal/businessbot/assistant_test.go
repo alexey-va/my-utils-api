@@ -297,7 +297,8 @@ func TestAssistantGroupScopeAndPrivateCatalog(t *testing.T) {
 		}
 		pressReconciliationMenu(t, bot, sender, "Сформировать PDF")
 		if changed {
-			if sender.pdfs != 0 || len(service.generated) != 0 || !strings.Contains(sender.messages[1].text, "Состав группы изменился") {
+			last := sender.messages[len(sender.messages)-1]
+			if sender.pdfs != 0 || len(service.generated) != 0 || last.id != sender.messages[0].id || !strings.Contains(last.text, "Состав группы изменился") {
 				t.Fatal("changed group was not rejected")
 			}
 		} else if sender.pdfs != 1 || len(service.generated) != 1 || service.generated[0][1] != group.ID {

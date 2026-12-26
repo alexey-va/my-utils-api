@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"html"
+	"log/slog"
 	"net/mail"
 	"slices"
 	"strings"
@@ -23,6 +24,7 @@ type gmailOffer struct {
 	draft   Draft
 	file    business.File
 	plan    emailPlan
+	caption string
 }
 
 type emailPlan struct {
@@ -64,30 +66,65 @@ func (t *Telegram) deliverPDF(ctx context.Context, d Draft, file business.File, 
 	if len(t.offers) >= 8 {
 		t.offers = slices.Delete(t.offers, 0, 1)
 	}
-	t.offers = append(t.offers, gmailOffer{token, now.Add(15 * time.Minute), d, file, plan})
+	t.offers = append(t.offers, gmailOffer{token: token, expires: now.Add(15 * time.Minute), draft: d, file: file, plan: plan, caption: caption})
 	return nil
 }
 
 const emailChanged = "Данные изменились. Запросите PDF заново."
 
-func (t *Telegram) draftEmail(ctx context.Context, token string) error {
+func (t *Telegram) draftEmail(ctx context.Context, messageID int, token string) error {
 	index := slices.IndexFunc(t.offers, func(o gmailOffer) bool { return o.token == token })
 	if t.gmail == nil || index < 0 || !t.offers[index].expires.After(time.Now()) {
 		return t.reply(ctx, "Кнопка уже использована или устарела. Проверьте черновики Gmail.", menuButton)
 	}
 	o := t.offers[index]
+	// A PDF has a caption, not an editable text message. Keep the original
+	// review notes visible on the exact attachment that the owner selected.
+	prefix := ""
+	if o.caption != "" {
+		prefix = html.EscapeString(o.caption) + "\n\n"
+	}
+	edit := func(timeout time.Duration, body, buttons string) error {
+		editCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		return t.bot.EditHTMLCaptionWithButtons(editCtx, t.userID, messageID, prefix+body, buttons)
+	}
+	if err := edit(statusTimeout, "<i>Готовлю черновик…</i>", ""); err != nil {
+		slog.WarnContext(ctx, "business Telegram draft progress unavailable")
+	}
+	finish := func(body, plain, buttons string) error {
+		if err := edit(editTimeout, body, buttons); err == nil {
+			return nil
+		}
+		// If the caption is full, restore the original notes and remove the
+		// temporary status. Send only the result separately, never retry Gmail.
+		slog.WarnContext(ctx, "business Telegram draft caption unavailable")
+		if err := edit(statusTimeout, "Результат ниже.", buttons); err != nil && buttons != menuButton {
+			plain = "🟡 Нет доступа к Gmail. Проверьте подключение и запросите PDF заново."
+			body = plain
+		}
+		if err := t.replyHTML(ctx, body, plain, menuButton); err != nil {
+			// A draft may already exist. Never turn a display failure into
+			// the runner's generic instruction to repeat the operation.
+			slog.WarnContext(ctx, "business Telegram draft result unavailable")
+		}
+		return nil
+	}
+	problemReply := func(text string) error {
+		return finish(html.EscapeString(text), text, menuButton)
+	}
 	plan, problem := t.emailPlan(ctx, o.draft, o.file)
 	if problem != "" {
-		return t.reply(ctx, "🟡 "+problem, menuButton)
+		return problemReply("🟡 " + problem)
 	}
 	if plan != o.plan {
-		return t.reply(ctx, "🟡 "+emailChanged, menuButton)
+		return problemReply("🟡 " + emailChanged)
 	}
 	if o.draft.Kind == "reconciliation" {
 		d := o.draft
 		revision, err := t.service.ReconciliationRevision(ctx, t.owner, d.CounterpartyID, d.From, d.To)
 		if err != nil || revision != o.file.StatementRevision {
-			return t.reply(ctx, "🟡 "+emailChanged, menuButton)
+			return problemReply("🟡 " + emailChanged)
 		}
 	}
 	// A lost CLI response can mean a draft exists. Consume before the write.
@@ -98,22 +135,23 @@ func (t *Telegram) draftEmail(ctx context.Context, token string) error {
 	case errors.Is(err, errGmailExisting):
 		title = "Черновик уже есть"
 	case errors.Is(err, errGmailEdited):
-		return t.reply(ctx, "🟡 В Gmail есть похожий черновик с изменениями. Проверьте его вручную.", menuButton)
+		return problemReply("🟡 В Gmail есть похожий черновик с изменениями. Проверьте его вручную.")
 	case errors.Is(err, errGmailUnavailable):
 		// The initial read failed. Creation was never attempted.
 		t.offers = append(t.offers, o)
-		return t.reply(ctx, "🟡 Нет доступа к Gmail. Проверьте подключение и повторите.", menuButton)
+		const unavailable = "🟡 Нет доступа к Gmail. Проверьте подключение и повторите."
+		return finish(unavailable, unavailable, "Черновик Gmail:gmail:"+token)
 	case errors.Is(err, errGmailTooLarge):
-		return t.reply(ctx, "PDF слишком большой. Прикрепите его в Gmail вручную.", menuButton)
+		return problemReply("PDF слишком большой. Прикрепите его в Gmail вручную.")
 	case err != nil:
-		return t.reply(ctx, "🟡 Проверьте черновики Gmail. Не удалось подтвердить результат.", menuButton)
+		return problemReply("🟡 Проверьте черновики Gmail. Не удалось подтвердить результат.")
 	}
 	link := "https://mail.google.com/mail/u/0/#drafts"
 	if safe := safeGmailViewURL(url); safe != "" {
 		link = safe
 	}
 	body := "<b>" + title + "</b>\n" + html.EscapeString(plan.to) + "\n\n<a href=\"" + html.EscapeString(link) + "\">Открыть в Gmail</a>"
-	return t.replyHTML(ctx, body, title+"\n"+plan.to, menuButton)
+	return finish(body, title+"\n"+plan.to, menuButton)
 }
 
 func emailRecipient(w business.Workspace, id string) (email, name string) {
